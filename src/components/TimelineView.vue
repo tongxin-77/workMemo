@@ -1,0 +1,151 @@
+<script setup lang="ts">
+import AiQuestions from "./AiQuestions.vue";
+import { computed, ref } from "vue";
+import { STATUS_LABEL, TYPE_LABEL, PRIORITY_LABEL, type Memo, type MemoStatus } from "../api";
+import { addDays, byDue, dueBadge, groupOf, md, tagList, weekday, weekEnd, whoText, type GroupKey } from "../utils/due";
+import { srcBadge } from "../utils/sync";
+import { openExternal } from "../utils/hours";
+import SyncWarn from "./SyncWarn.vue";
+
+/** pending：AI 补全中的条目 id，暂列于顶部“刚刚添加”分组；allDone：已完成组不限近 7 天（左侧导航“已完成”） */
+const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[]; allDone?: boolean }>();
+const emit = defineEmits<{ edit: [Memo]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
+
+const GROUPS: [GroupKey | "new", string][] = [
+  ["new", "刚刚添加"],
+  ["over", "已逾期"],
+  ["today", "今天"],
+  ["tomorrow", "明天"],
+  ["week", "本周"],
+  ["later", "以后"],
+  ["none", "无截止"],
+  ["done", "已完成"],
+];
+
+function sub(k: GroupKey | "new") {
+  if (k === "today") return `${md(addDays(0))} ${weekday(addDays(0))}`;
+  if (k === "tomorrow") return `${md(addDays(1))} ${weekday(addDays(1))}`;
+  if (k === "week") return `${md(addDays(2))} 至 ${md(addDays(weekEnd()))}`;
+  if (k === "done") return props.allDone ? "" : "近 7 天";
+  return "";
+}
+
+const groups = computed(() =>
+  GROUPS.map(([key, name]) => {
+    const rows = props.list.filter((m) => (props.pending.includes(m.id) ? "new" : groupOf(m, props.allDone)) === key);
+    rows.sort(key === "done" ? (a, b) => (b.completed_at ?? "").localeCompare(a.completed_at ?? "") : byDue);
+    return { key, name, sub: sub(key), rows };
+  }).filter((g) => g.rows.length),
+);
+
+// 勾选时先播放打勾动画再提交
+const checking = ref<number | null>(null);
+function toggle(m: Memo) {
+  if (m.status === "done") return emit("status", m, "todo");
+  checking.value = m.id;
+  window.setTimeout(() => {
+    checking.value = null;
+    emit("status", m, "done");
+  }, 260);
+}
+</script>
+
+<template>
+  <main class="list" aria-label="按截止时间分组">
+    <section v-for="g in groups" :key="g.key" class="group" :class="'g-' + g.key">
+      <div class="ghead">
+        <h2>{{ g.name }}</h2>
+        <span v-if="g.sub" class="d">{{ g.sub }}</span>
+        <span class="n">{{ g.rows.length }}</span>
+      </div>
+      <template v-for="m in g.rows" :key="m.id">
+      <div v-if="g.key === 'new'" class="row pending">
+        <button class="chk" disabled aria-label="AI 识别中" />
+        <div class="rmain">
+          <span class="pri" style="opacity: 0.1" />
+          <span class="title" :title="m.title">{{ m.title }}</span>
+          <span class="ai-pending">✨ AI 识别中…</span>
+        </div>
+        <span /><span />
+      </div>
+      <div
+        v-else
+        class="row"
+        :class="[m.status, { flash: flashId === m.id, checking: checking === m.id }]"
+        tabindex="0"
+        @click="emit('edit', m)"
+        @keydown.enter.self="emit('edit', m)"
+      >
+        <button
+          class="chk"
+          :aria-label="m.status === 'done' ? '重新打开' : '标记完成'"
+          :aria-pressed="m.status === 'done'"
+          @click.stop="toggle(m)"
+        >
+          <svg width="10" height="8" aria-hidden="true"><path d="M1 4l3 3 5-6" stroke="#fff" stroke-width="1.7" fill="none" /></svg>
+        </button>
+        <div class="rmain">
+          <span class="pri" :class="m.priority" :title="'优先级 ' + PRIORITY_LABEL[m.priority]" />
+          <button v-if="srcBadge(m)" class="src" :class="srcBadge(m)!.cls" :title="srcBadge(m)!.tip" @click.stop="openExternal(m.external_url)">{{ srcBadge(m)!.text }}</button>
+          <span class="title" :title="m.title">{{ m.title }}</span>
+          <SyncWarn :memo="m" @retry="emit('retry', m)" />
+          <span class="chips">
+            <span v-if="m.project_name" class="proj" :class="{ off: !m.project_active }" :title="m.project_active ? '项目' : '项目（已停用）'">{{ m.project_name }}</span>
+            <span class="chip" :class="{ req: m.type === 'requirement' }">{{ TYPE_LABEL[m.type] }}</span>
+            <span v-if="m.status === 'doing' || m.status === 'shelved'" class="chip" :class="'st-' + m.status">{{ STATUS_LABEL[m.status] }}</span>
+            <span v-if="whoText(m)" class="chip who">{{ whoText(m) }}</span>
+            <span v-for="t in tagList(m)" :key="t" class="chip tag">#{{ t }}</span>
+            <AiQuestions :memo="m" @answered="emit('answered', $event)" />
+          </span>
+        </div>
+        <span class="due" :class="dueBadge(m).cls" :title="dueBadge(m).tip">{{ dueBadge(m).text }}</span>
+        <span class="acts">编辑</span>
+      </div>
+      </template>
+    </section>
+    <p v-if="!groups.length" class="empty">没有符合条件的条目。换个筛选条件，或在上方一句话新建。</p>
+  </main>
+</template>
+
+<style scoped>
+.list { overflow: auto; padding: 0 8px 24px 0; scrollbar-width: thin; scrollbar-color: rgba(var(--c-accent), 0.25) transparent; }
+.group { position: relative; }
+.group::before { content: ""; position: absolute; left: 15px; top: 0; bottom: 0; width: 2px; border-radius: 1px; background: linear-gradient(var(--mist-1), rgba(var(--c-lilac), 0.45)); }
+.ghead { position: sticky; top: 0; z-index: 2; border-radius: 10px; display: flex; align-items: center; gap: 10px; padding: 14px 0 6px;
+  background: linear-gradient(rgba(var(--c-ghead), 0.96) 70%, rgba(var(--c-ghead), 0)); backdrop-filter: blur(6px); }
+.ghead::before { content: ""; width: 12px; height: 12px; flex: none; margin: 0 10px; border-radius: 50%; background: rgb(var(--c-hi)); box-shadow: 0 0 0 2px var(--lilac); }
+.ghead h2 { font: 600 15px/1 var(--font-d); letter-spacing: 0.04em; }
+.ghead .d { font-size: 12px; color: var(--ink-3); }
+.ghead .n { font-size: 12px; color: var(--ink-2); background: rgba(var(--c-ink), 0.06); padding: 0 8px; border-radius: 9px; line-height: 18px; }
+.g-over .ghead::before { background: var(--red); box-shadow: 0 0 0 4px var(--red-bg); }
+.g-over .ghead h2 { color: var(--red); }
+.g-today .ghead::before { background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+.g-tomorrow .ghead::before { background: var(--amber-dot); box-shadow: 0 0 0 4px var(--amber-bg); }
+.g-new .ghead::before { background: linear-gradient(135deg, var(--accent), var(--lilac)); box-shadow: 0 0 0 4px rgba(var(--c-lilac), 0.25); }
+.g-new .ghead h2 { color: var(--accent); }
+.row.pending { cursor: default; }
+.row.pending:hover { background: none; box-shadow: none; }
+.row.pending .title { color: var(--ink-3); }
+.chk:disabled { opacity: 0.4; }
+.g-done .ghead::before { background: var(--green); box-shadow: 0 0 0 4px var(--green-bg); }
+
+.row { position: relative; display: grid; grid-template-columns: 32px 1fr auto 52px; align-items: center; column-gap: 10px; min-height: 46px; padding: 4px 8px 4px 0;
+  border-radius: var(--r-md); cursor: pointer; transition: background 0.15s, box-shadow 0.15s; }
+.row:hover { background: rgba(var(--c-hi), 0.8); box-shadow: 0 4px 16px -8px rgba(var(--c-shadow), 0.25); }
+.chk { width: 20px; height: 20px; margin-left: 6px; border-radius: 50%; background: var(--chk-bg); box-shadow: inset 0 0 0 1.5px rgba(var(--c-accent), 0.4); display: grid; place-items: center;
+  position: relative; z-index: 1; transition: box-shadow 0.15s, background 0.2s, transform 0.2s var(--ease); }
+.chk:hover { box-shadow: inset 0 0 0 2px var(--accent); background: rgb(var(--c-hi)); }
+.chk svg { opacity: 0; transform: scale(0.5); transition: all 0.2s var(--ease); }
+.chk path { stroke: var(--on-accent); }
+.row.done .chk, .row.checking .chk { background: var(--green); box-shadow: none; }
+.row.done .chk svg, .row.checking .chk svg { opacity: 1; transform: none; }
+.row.checking .chk { transform: scale(1.15); }
+.rmain { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.title { font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 340px; }
+.row.done .title { color: var(--ink-3); text-decoration: line-through; text-decoration-color: rgba(var(--c-ink), 0.3); }
+.row.shelved .title { color: var(--ink-3); }
+.chips { display: flex; gap: 4px; flex: none; align-items: center; }
+.acts { opacity: 0; transition: opacity 0.15s; font-size: 12px; color: var(--accent); text-align: right; }
+.row:hover .acts, .row:focus-within .acts { opacity: 1; }
+.empty { padding: 48px 0; text-align: center; color: var(--ink-3); font-size: 13px; }
+</style>

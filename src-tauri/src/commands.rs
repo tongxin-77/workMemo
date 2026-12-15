@@ -1,0 +1,100 @@
+use std::sync::Mutex;
+
+use rusqlite::Connection;
+use tauri::State;
+
+use crate::db::{self, DictInput, DictItem, ListQuery, ListResult, Memo, MemoInput, Settings, SettingsInput};
+use crate::sync::{self, Remotes};
+
+pub type Db = Mutex<Connection>;
+
+fn lock<'a>(db: &'a State<'_, Db>) -> Result<std::sync::MutexGuard<'a, Connection>, String> {
+    db.lock().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_memos(db: State<'_, Db>, query: ListQuery) -> Result<ListResult, String> {
+    db::list_memos(&*lock(&db)?, &query)
+}
+
+#[tauri::command]
+pub fn get_memo(db: State<'_, Db>, id: i64) -> Result<Memo, String> {
+    db::get_memo(&*lock(&db)?, id)
+}
+
+#[tauri::command]
+pub fn create_memo(db: State<'_, Db>, memo: MemoInput) -> Result<Memo, String> {
+    db::create_memo(&*lock(&db)?, &memo)
+}
+
+/// 第 5 步：本地改为已完成的同步条目随即回写（13.4）；禅道任务带本次消耗工时。
+/// 回写失败不回滚本地状态，结果体现在返回条目的 sync_error 上
+async fn after_change(db: &Db, id: i64, consumed_hours: Option<f64>) -> Result<Memo, String> {
+    let (queued, remotes) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let m = db::get_memo(&conn, id)?;
+        if let Some(h) = consumed_hours.filter(|_| m.pending_writeback.is_some()) {
+            sync::set_consumed(&conn, id, h)?;
+        }
+        (m.pending_writeback.is_some() && m.status == "done", Remotes::load(&conn)?.0)
+    };
+    if queued {
+        let _ = sync::flush(db, &remotes, id).await;
+    }
+    db::get_memo(&*db.lock().map_err(|e| e.to_string())?, id)
+}
+
+#[tauri::command]
+pub async fn update_memo(db: State<'_, Db>, id: i64, memo: MemoInput, consumed_hours: Option<f64>) -> Result<Memo, String> {
+    db::update_memo(&*lock(&db)?, id, &memo)?;
+    after_change(&db, id, consumed_hours).await
+}
+
+/// 同一条目已完成但回写失败时再次以 done 调用 = 用新工时重试回写
+#[tauri::command]
+pub async fn set_memo_status(db: State<'_, Db>, id: i64, status: String, consumed_hours: Option<f64>) -> Result<Memo, String> {
+    db::set_memo_status(&*lock(&db)?, id, &status)?;
+    after_change(&db, id, consumed_hours).await
+}
+
+#[tauri::command]
+pub fn delete_memo(db: State<'_, Db>, id: i64) -> Result<(), String> {
+    db::delete_memo(&*lock(&db)?, id)
+}
+
+#[tauri::command]
+pub fn list_tags(db: State<'_, Db>) -> Result<Vec<String>, String> {
+    db::list_tags(&*lock(&db)?)
+}
+
+#[tauri::command]
+pub fn get_settings(db: State<'_, Db>) -> Result<Settings, String> {
+    db::get_settings(&*lock(&db)?)
+}
+
+#[tauri::command]
+pub fn save_settings(db: State<'_, Db>, settings: SettingsInput) -> Result<Settings, String> {
+    db::save_settings(&*lock(&db)?, &settings)
+}
+
+// ---- 3.5 项目 / 人员清单与 AI 追问 ----
+
+#[tauri::command]
+pub fn list_dict(db: State<'_, Db>, kind: String, include_inactive: Option<bool>) -> Result<Vec<DictItem>, String> {
+    db::list_dict(&*lock(&db)?, &kind, include_inactive.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn save_dict_item(db: State<'_, Db>, kind: String, item: DictInput) -> Result<DictItem, String> {
+    db::save_dict_item(&*lock(&db)?, &kind, &item)
+}
+
+#[tauri::command]
+pub fn delete_dict_item(db: State<'_, Db>, kind: String, id: i64) -> Result<(), String> {
+    db::delete_dict_item(&*lock(&db)?, &kind, id)
+}
+
+#[tauri::command]
+pub fn answer_ai_question(db: State<'_, Db>, id: i64, field: String, value: Option<String>) -> Result<Memo, String> {
+    db::answer_ai_question(&*lock(&db)?, id, &field, value.as_deref())
+}

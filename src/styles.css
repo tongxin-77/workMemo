@@ -1,0 +1,240 @@
+/* 视觉规范取自 docs/design/06-final.html（雾蓝） */
+:root {
+  --mist-1: #c9d5f6; --mist-2: #dcd2f4; --mist-3: #eaf0fb;
+  --accent: #5566d6; --accent-2: #4757c6; --accent-soft: #e6e9fb; --lilac: #9c8fe0;
+  --ink: #1e2440; --ink-2: #4f5677; --ink-3: #6e7494;
+  --line: rgba(var(--c-accent), 0.12); --line-2: rgba(var(--c-ink), 0.1);
+  --glass: rgba(var(--c-hi), 0.62); --glass-strong: rgba(var(--c-hi), 0.84);
+  --red: #b8364f; --red-bg: #fbe7ec;
+  --amber: #a65a12; --amber-bg: #fceedc;
+  --green: #2e7d5b; --green-bg: #e2f3ea;
+  --fs: #2b62c2; --fs-bg: #e1eefe;
+  --zt: #16707d; --zt-bg: #ddf0f2;
+  --r-sm: 8px; --r-md: 12px; --r-lg: 16px; --r-pill: 999px;
+  --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-d: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  /* 深色模式需要换色的地方：RGB 三元组供 rgba(var(--c-*), a) 使用，浅色取值与原写死的颜色一致 */
+  --c-hi: 255, 255, 255; --c-edge: 255, 255, 255; --c-ink: 30, 36, 64; --c-accent: 85, 102, 214; --c-lilac: 156, 143, 224;
+  --c-shadow: 48, 58, 120; --c-ghead: 240, 242, 252; --c-sheet: 250, 251, 255;
+  --field: #fff; --seg-on: #fff; --chk-bg: #f4f6fd; --on-accent: #fff; --accent-3: #7b6fd6; --req: #5d4fb0; --amber-dot: #e09a4f;
+  --glow-1: #b7c6f8; --glow-2: #d7c8f6; --scrim: rgba(60, 70, 130, 0.18); --scrim-soft: rgba(60, 70, 130, 0.14);
+
+  /* Element Plus 主题（消息框、提示） */
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: #8894e2;
+  --el-color-primary-light-5: #aab3eb;
+  --el-color-primary-light-7: #ccd1f3;
+  --el-color-primary-light-8: #dde0f7;
+  --el-color-primary-light-9: var(--accent-soft);
+  --el-color-primary-dark-2: var(--accent-2);
+  --el-color-danger: var(--red);
+  --el-font-family: var(--font);
+  --el-border-radius-base: var(--r-sm);
+  --el-text-color-primary: var(--ink);
+  --el-text-color-regular: var(--ink-2);
+}
+
+/* 深色“纯黑 OLED”（docs/design/dark-05.html）：#000 底、面板 #0a0a0a、卡片 #141414、发丝细线分区，无渐变无光晕，淡紫强调；html.dark 由 index.html 内联脚本与 src/theme.ts 切换 */
+html.dark {
+  --mist-1: #000; --mist-2: #000; --mist-3: #000;
+  --accent: #bd9fff; --accent-2: #d2bfff; --accent-3: #bd9fff; --accent-soft: rgba(189, 159, 255, 0.14); --lilac: #bd9fff;
+  --ink: #f5f5f5; --ink-2: #b4b4b4; --ink-3: #8e8e8e;
+  --line: #242424; --line-2: #303030;
+  --glass: #0a0a0a; --glass-strong: #141414;
+  --red: #ff6f7d; --red-bg: rgba(255, 111, 125, 0.14);
+  --amber: #f3b54a; --amber-bg: rgba(243, 181, 74, 0.14); --amber-dot: #f3b54a;
+  --green: #5fd592; --green-bg: rgba(95, 213, 146, 0.14);
+  --fs: #6fb0ff; --fs-bg: rgba(111, 176, 255, 0.14);
+  --zt: #47cbbf; --zt-bg: rgba(71, 203, 191, 0.14);
+  --c-hi: 20, 20, 20; --c-edge: 36, 36, 36; --c-ink: 245, 245, 245; --c-accent: 189, 159, 255; --c-lilac: 189, 159, 255;
+  --c-shadow: 0, 0, 0; --c-ghead: 10, 10, 10; --c-sheet: 18, 18, 18;
+  --field: #000; --seg-on: #141414; --chk-bg: #000; --on-accent: #140a2c; --req: #ec9ad9;
+  --glow-1: transparent; --glow-2: transparent; --scrim: rgba(0, 0, 0, 0.6); --scrim-soft: rgba(0, 0, 0, 0.6);
+  /* 仅深色用到的 dark-05 色板项 */
+  --card: #141414; --dlg: #121212; --hover: rgba(245, 245, 245, 0.05); --chip: rgba(245, 245, 245, 0.07);
+  --accent-line: rgba(189, 159, 255, 0.35); --ring: rgba(189, 159, 255, 0.65); --req-bg: rgba(236, 154, 217, 0.14);
+  scrollbar-color: var(--line-2) transparent;
+
+  /* Element Plus 深色变量映射到 OLED 色板（element-plus/theme-chalk/dark/css-vars.css 之后覆盖；light-N = 强调色与 #141414 混合） */
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: #8a75b9;
+  --el-color-primary-light-5: #695a8a;
+  --el-color-primary-light-7: #473e5b;
+  --el-color-primary-light-8: #363043;
+  --el-color-primary-light-9: #25222b;
+  --el-color-primary-dark-2: var(--accent-2);
+  --el-color-danger: var(--red);
+  --el-color-danger-light-3: #b9545e;
+  --el-color-danger-light-5: #8a4249;
+  --el-color-danger-light-7: #5b2f34;
+  --el-color-danger-light-8: #432629;
+  --el-color-danger-light-9: #2b1d1e;
+  --el-color-danger-dark-2: #ff8c97;
+  --el-bg-color-page: #000;
+  --el-bg-color: #0a0a0a;
+  --el-bg-color-overlay: #121212;
+  --el-text-color-primary: var(--ink);
+  --el-text-color-regular: var(--ink-2);
+  --el-text-color-secondary: var(--ink-3);
+  --el-text-color-placeholder: var(--ink-3);
+  --el-text-color-disabled: #5c5c5c;
+  --el-border-color-darker: #4a4a4a;
+  --el-border-color-dark: #3c3c3c;
+  --el-border-color: #303030;
+  --el-border-color-light: #242424;
+  --el-border-color-lighter: #1f1f1f;
+  --el-border-color-extra-light: #1a1a1a;
+  --el-fill-color-darker: #2a2a2a;
+  --el-fill-color-dark: #242424;
+  --el-fill-color: #1e1e1e;
+  --el-fill-color-light: #1a1a1a;
+  --el-fill-color-lighter: #161616;
+  --el-fill-color-extra-light: #141414;
+  --el-fill-color-blank: #000;
+  --el-mask-color: rgba(0, 0, 0, 0.6);
+  --el-mask-color-extra-light: rgba(0, 0, 0, 0.3);
+}
+/* 浅色强调底上用深字 */
+html.dark .el-button--primary, html.dark .el-button--danger {
+  --el-button-text-color: var(--on-accent); --el-button-hover-text-color: var(--on-accent); --el-button-active-text-color: var(--on-accent);
+}
+
+/* OLED 结构差异：实色面板 + 细线、去掉玻璃模糊/渐变/光晕。html.dark 前缀让这些规则压过组件 scoped 样式（多一个类 + 元素） */
+html.dark .main, html.dark .agent { backdrop-filter: none; border-color: var(--line); }
+html.dark .logo { background: var(--accent); box-shadow: none; }
+html.dark .rail button:hover { background: var(--hover); }
+html.dark .rail button[aria-current="true"] { background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
+html.dark .quick { background: var(--ring); }
+html.dark .quick:focus-within { box-shadow: none; }
+html.dark .quick-in { background: var(--field); }
+html.dark .qhint b { background: var(--accent); }
+html.dark .btn.primary { font-weight: 600; }
+html.dark .kbd { background: var(--chip); box-shadow: inset 0 -1px 0 var(--line-2); }
+html.dark .seg button[aria-pressed="true"] { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), inset 0 0 0 1px var(--line); }
+html.dark .switch .t { background: var(--line-2); }
+html.dark .switch .t::after { background: var(--ink-2); box-shadow: none; }
+html.dark .switch[aria-checked="true"] .t { background: var(--accent); }
+html.dark .switch[aria-checked="true"] .t::after { background: var(--on-accent); }
+html.dark .sel.on { border-color: var(--accent-line); background: var(--accent-soft); }
+html.dark .sel option { background: var(--dlg); }
+html.dark .search { background: var(--field); }
+html.dark .card-g { background: var(--card); border-color: var(--line); }
+html.dark .chip.req { background: var(--req-bg); }
+html.dark .chip.st-shelved { background: none; box-shadow: inset 0 0 0 1px var(--line-2); }
+html.dark .op.dict { background: var(--req-bg); }
+html.dark .proj { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+html.dark .proj.off { background: var(--chip); box-shadow: inset 2px 0 0 var(--ink-3); }
+/* 时间线 */
+html.dark .list, html.dark .cards { scrollbar-color: var(--line-2) transparent; }
+html.dark .group::before { background: var(--line); }
+html.dark .ghead { backdrop-filter: none; }
+html.dark .ghead::before { background: var(--glass); }
+html.dark .g-new .ghead::before { background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+html.dark .row:hover { background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
+/* 看板 */
+html.dark .lane { background: var(--hover); border-color: var(--line); }
+html.dark .lane.over { background: var(--card); }
+html.dark .board .card { background: var(--card); border-color: var(--line); box-shadow: none; }
+html.dark .board .card:hover { border-color: var(--accent-line); }
+html.dark .board .card.pending { border-color: rgba(var(--c-accent), 0.45); }
+html.dark .board .l-shelved .card { background: transparent; }
+/* 窗口按钮、弹窗、抽屉、浮层：实色无模糊 */
+html.dark .caps { background: var(--card); border-color: var(--line-2); box-shadow: 0 6px 18px -6px rgba(0, 0, 0, 0.5); backdrop-filter: none; }
+html.dark .mask { backdrop-filter: blur(4px); }
+html.dark .dlg { background: var(--dlg); border-color: var(--line-2); box-shadow: 0 30px 70px rgba(0, 0, 0, 0.6); backdrop-filter: none; }
+html.dark .sheet { background: var(--dlg); border-left-color: var(--line-2); backdrop-filter: none; }
+html.dark .synced { background: var(--hover); border: 1px solid var(--line); }
+html.dark .field[readonly] { background: transparent; }
+html.dark .field[readonly]:hover { border-color: var(--line-2); }
+html.dark .agent .card.pending { border-color: var(--accent-line); box-shadow: inset 3px 0 0 var(--accent); }
+html.dark li.del .tt { text-decoration-color: rgba(255, 111, 125, 0.45); }
+html.dark .el-popover.el-popper.aiq-pop { background: var(--dlg); border-color: var(--line-2); backdrop-filter: none; }
+html.dark .el-message, html.dark .toast { background: var(--card); border-color: var(--accent-line); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); backdrop-filter: none; }
+
+* { box-sizing: border-box; margin: 0; }
+html, body, #app { height: 100%; }
+body { font: 14px/1.5 var(--font); color: var(--ink); background: var(--mist-3); overflow: hidden; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: none; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 按钮 / 分段 / 开关 */
+.btn { height: 32px; padding: 0 14px; border-radius: var(--r-sm); display: inline-flex; align-items: center; justify-content: center; gap: 6px; color: var(--ink-2); white-space: nowrap;
+  background: rgba(var(--c-hi), 0.7); border: 1px solid var(--line-2); transition: background 0.15s, color 0.15s, border-color 0.15s; }
+.btn:hover:not(:disabled) { background: rgb(var(--c-hi)); color: var(--ink); }
+.btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.btn.primary:hover:not(:disabled) { background: var(--accent-2); color: var(--on-accent); }
+.btn.ghost { background: none; border-color: transparent; }
+.btn.ghost:hover:not(:disabled) { background: rgba(var(--c-hi), 0.7); }
+.btn.danger { color: var(--red); background: none; border-color: transparent; }
+.btn.danger:hover:not(:disabled) { background: var(--red-bg); color: var(--red); }
+.btn svg { width: 15px; height: 15px; }
+.btn:disabled { opacity: 0.5; }
+/* 后续步骤才开放的按钮：外层 span 承载提示 */
+.later { display: inline-flex; cursor: help; }
+
+.seg { display: flex; padding: 3px; border-radius: var(--r-pill); background: rgba(var(--c-ink), 0.06); }
+.seg button { height: 26px; padding: 0 14px; border-radius: var(--r-pill); font-size: 13px; color: var(--ink-2); display: inline-flex; align-items: center; gap: 6px; transition: background 0.15s, color 0.15s; }
+.seg button:hover:not(:disabled) { color: var(--ink); }
+.seg button[aria-pressed="true"] { background: var(--seg-on); color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px rgba(var(--c-shadow), 0.14); }
+.seg button:disabled { opacity: 0.6; }
+.seg svg { width: 14px; height: 14px; }
+
+.switch { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 13px; height: 32px; padding: 0 6px; border-radius: var(--r-sm); }
+.switch .t { width: 34px; height: 20px; border-radius: 10px; background: rgba(var(--c-ink), 0.18); position: relative; }
+.switch .t::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); }
+.switch:disabled { opacity: 0.55; }
+
+/* 标记：优先级 / 来源 / 芯片 / 截止 */
+.pri { width: 4px; height: 16px; border-radius: 2px; background: var(--accent); flex: none; }
+.pri.medium { opacity: 0.45; }
+.pri.low { opacity: 0.18; }
+.src { font-size: 10.5px; line-height: 18px; padding: 0 6px; border-radius: 5px; font-weight: 600; flex: none; }
+.src.fs { background: var(--fs-bg); color: var(--fs); }
+.src.zt { background: var(--zt-bg); color: var(--zt); }
+button.src { cursor: pointer; transition: box-shadow 0.15s; }
+button.src:hover { box-shadow: inset 0 0 0 1px currentColor; }
+/* 第 5 步同步异常：悬停看原因；可重试的（禅道拒绝工时）可点 */
+.warn { color: var(--amber); cursor: help; flex: none; font-size: 13px; line-height: 18px; padding: 0 2px; border-radius: 4px; }
+.warn.act { cursor: pointer; }
+.warn.act:hover { background: var(--amber-bg); }
+.btn.spin svg { animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.chip { font-size: 12px; line-height: 20px; padding: 0 8px; border-radius: var(--r-pill); color: var(--ink-2); background: rgba(var(--c-ink), 0.05); white-space: nowrap; }
+.chip.req { background: rgba(var(--c-lilac), 0.16); color: var(--req); }
+.chip.st-doing { background: var(--accent-soft); color: var(--accent); }
+.chip.st-shelved { background: rgba(var(--c-ink), 0.04); color: var(--ink-3); }
+.chip.who, .chip.tag { background: none; padding: 0 2px; color: var(--ink-3); }
+/* 3.5 项目小标：方角标签 + 左侧色条，和圆角的类型芯片区分；停用项目变灰 */
+.proj { font-size: 11.5px; line-height: 18px; padding: 0 7px 0 6px; border-radius: 5px; white-space: nowrap; flex: none; max-width: 140px; overflow: hidden; text-overflow: ellipsis;
+  color: var(--accent); background: rgba(var(--c-accent), 0.07); box-shadow: inset 2px 0 0 rgba(var(--c-accent), 0.55), inset 0 0 0 1px rgba(var(--c-accent), 0.16); }
+.proj.off { color: var(--ink-3); background: rgba(var(--c-ink), 0.04); box-shadow: inset 2px 0 0 rgba(var(--c-ink), 0.25), inset 0 0 0 1px rgba(var(--c-ink), 0.1); }
+.due { font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.due.over { color: var(--red); background: var(--red-bg); padding: 1px 8px; border-radius: var(--r-pill); font-weight: 600; }
+.due.today { color: var(--accent); background: var(--accent-soft); padding: 1px 8px; border-radius: var(--r-pill); font-weight: 600; }
+.due.soon { color: var(--amber); background: var(--amber-bg); padding: 1px 8px; border-radius: var(--r-pill); font-weight: 600; }
+.due.ok { color: var(--green); }
+
+/* 表单控件 */
+.field { height: 34px; border-radius: var(--r-sm); border: 1px solid rgba(var(--c-ink), 0.14); background: var(--field); padding: 0 10px; width: 100%; outline: none; transition: border-color 0.15s, box-shadow 0.15s; }
+.field:hover { border-color: rgba(var(--c-ink), 0.26); }
+.field:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(var(--c-accent), 0.14); }
+.field.bad { border-color: var(--red); box-shadow: 0 0 0 3px var(--red-bg); }
+textarea.field { height: 92px; padding: 8px 10px; resize: none; line-height: 1.6; }
+
+.flash { animation: flash 1.6s ease-out; }
+@keyframes flash { 0%, 40% { background: rgba(var(--c-lilac), 0.22); } }
+.btn.sm { height: 28px; padding: 0 10px; font-size: 12.5px; }
+/* AI 进行中的流光标记 */
+.ai-pending { font-size: 12px; line-height: 20px; color: var(--accent); padding: 0 8px; border-radius: var(--r-pill); white-space: nowrap;
+  background: linear-gradient(90deg, var(--accent-soft) 30%, rgb(var(--c-hi)) 50%, var(--accent-soft) 70%) 0 0 / 200% 100%; animation: shimmer 1.2s linear infinite; }
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+
+/* Element Plus 消息：做成雾面胶囊 */
+.el-message { border-radius: var(--r-pill); background: rgba(var(--c-hi), 0.92); backdrop-filter: blur(20px); border: 1px solid rgba(var(--c-accent), 0.25); box-shadow: 0 10px 30px rgba(var(--c-accent), 0.22); }
+.el-message--success .el-message__content { color: var(--accent); font-weight: 600; }
+.el-message-box { border-radius: var(--r-lg); }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

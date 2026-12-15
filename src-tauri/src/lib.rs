@@ -1,0 +1,165 @@
+mod agent;
+mod ai;
+mod commands;
+mod db;
+mod feishu;
+#[cfg(test)]
+mod mock;
+mod sync;
+mod zentao;
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use rusqlite::Connection;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// F9：托盘图标，菜单“显示主窗口”“退出”，左键单击也显示主窗口
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut tray = TrayIconBuilder::new()
+        .tooltip("备忘录 workMemo")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+/// 本地日期和小时，借 SQLite 的 localtime 计算，避免额外引入时间库
+fn local_now(app: &AppHandle) -> Option<(String, i64)> {
+    let db = app.state::<commands::Db>();
+    let conn = db.lock().ok()?;
+    conn.query_row(
+        "SELECT date('now', 'localtime'), CAST(strftime('%H', 'now', 'localtime') AS INTEGER)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .ok()
+}
+
+/// F8：有逾期/今天到期的未完成条目时弹 Windows 通知
+fn notify_due(app: &AppHandle) {
+    let counts = {
+        let db = app.state::<commands::Db>();
+        let Ok(conn) = db.lock() else { return };
+        db::due_counts(&conn)
+    };
+    let Ok((over, today)) = counts else { return };
+    if over + today == 0 {
+        return;
+    }
+    let body = match (over, today) {
+        (0, t) => format!("今天到期 {t} 项"),
+        (o, 0) => format!("已逾期 {o} 项"),
+        (o, t) => format!("已逾期 {o} 项，今天到期 {t} 项"),
+    };
+    let _ = app.notification().builder().title("备忘录到期提醒").body(body).show();
+}
+
+/// 启动时检查一次，之后每天 9 点再检查一次（每分钟看一眼时钟；9 点前启动的当天 9 点也会提醒）
+fn start_due_notifier(app: AppHandle) {
+    std::thread::spawn(move || {
+        notify_due(&app);
+        let mut last = match local_now(&app) {
+            Some((date, hour)) if hour >= 9 => date,
+            _ => String::new(),
+        };
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            if let Some((date, hour)) = local_now(&app) {
+                if hour >= 9 && date != last {
+                    last = date;
+                    notify_due(&app);
+                }
+            }
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let conn = Connection::open(dir.join("workmemo.db"))?;
+            db::init(&conn)?;
+            app.manage::<commands::Db>(Mutex::new(conn));
+            app.manage::<agent::Agent>(Mutex::default());
+            app.manage(sync::PendingPlan::default());
+            setup_tray(app)?;
+            start_due_notifier(app.handle().clone());
+            Ok(())
+        })
+        // 关闭窗口 = 隐藏到托盘；退出走托盘菜单
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_memos,
+            commands::get_memo,
+            commands::create_memo,
+            commands::update_memo,
+            commands::set_memo_status,
+            commands::delete_memo,
+            commands::list_tags,
+            commands::get_settings,
+            commands::save_settings,
+            commands::list_dict,
+            commands::save_dict_item,
+            commands::delete_dict_item,
+            commands::answer_ai_question,
+            ai::ai_test_connection,
+            ai::ai_enrich_memo,
+            ai::ai_parse_query,
+            ai::ai_refine_requirement,
+            ai::ai_summarize,
+            agent::agent_send,
+            agent::agent_confirm,
+            agent::agent_reset,
+            sync::sync_preview,
+            sync::sync_apply,
+            sync::feishu_test_connection,
+            sync::zentao_test_connection,
+            sync::zentao_list_projects,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

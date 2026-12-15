@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>备忘录 workMemo</title>
+    <!-- 外观：Vue 挂载前按保存的模式（默认跟随系统）加 dark 类，避免启动时闪浅色；规则同 src/utils/theme.ts -->
+    <script>
+      (function () {
+        var m = localStorage.getItem("workmemo.theme");
+        if (m === "dark" || (m !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.classList.add("dark");
+      })();
+    </script>
+    <style>html.dark { background: #000; color-scheme: dark; }</style>
+  </head>
+
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

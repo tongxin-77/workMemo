@@ -1,0 +1,943 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>备忘录 · 定稿 Final（雾蓝 + 时间线 / 看板）</title>
+<style>
+/* ========== 1. Tokens（全部取自 02 雾蓝） ========== */
+:root{
+  --mist-1:#C9D5F6; --mist-2:#DCD2F4; --mist-3:#EAF0FB;
+  --accent:#5566D6; --accent-2:#4757C6; --accent-soft:#E6E9FB; --lilac:#9C8FE0;
+  --ink:#1E2440; --ink-2:#4F5677; --ink-3:#6E7494;
+  --line:rgba(85,102,214,.12); --line-2:rgba(30,36,64,.1);
+  --glass:rgba(255,255,255,.62); --glass-strong:rgba(255,255,255,.84);
+  /* 语义色：逾期 / 明天 / 完成 / 来源 */
+  --red:#B8364F; --red-bg:#FBE7EC;
+  --amber:#A65A12; --amber-bg:#FCEEDC;
+  --green:#2E7D5B; --green-bg:#E2F3EA;
+  --fs:#2B62C2; --fs-bg:#E1EEFE;
+  --zt:#16707D; --zt-bg:#DDF0F2;
+  --r-sm:8px; --r-md:12px; --r-lg:16px; --r-pill:999px;
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:20px; --s6:24px; --s7:32px;
+  --font:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;
+  --font-d:"Segoe UI Variable Display","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  --mono:"Cascadia Mono",Consolas,"Microsoft YaHei UI",monospace;
+  --ease:cubic-bezier(.2,.7,.2,1);
+}
+*{box-sizing:border-box;margin:0}
+body{min-height:100vh;display:grid;place-items:center;padding:var(--s6);font:14px/1.5 var(--font);color:var(--ink);background:#D9DEEF}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none}
+button:disabled{cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[hidden]{display:none!important}
+
+/* ========== 2. Window / chrome / rail ========== */
+.window{position:relative;width:1280px;height:800px;border-radius:var(--r-lg);overflow:hidden;
+  box-shadow:0 24px 60px rgba(48,58,120,.22),0 0 0 1px rgba(255,255,255,.6) inset;
+  background:linear-gradient(135deg,var(--mist-3) 0%,var(--mist-1) 45%,var(--mist-2) 100%);
+  display:grid;grid-template-rows:40px 1fr}
+.window::before,.window::after{content:"";position:absolute;border-radius:50%;filter:blur(70px);pointer-events:none}
+.window::before{width:520px;height:420px;left:-120px;bottom:-140px;background:#B7C6F8}
+.window::after{width:460px;height:380px;right:-80px;top:-120px;background:#D7C8F6}
+.chrome{position:relative;z-index:2;display:flex;align-items:center;gap:10px;padding-left:16px;font-size:12px;color:var(--ink-2)}
+.chrome .logo{width:16px;height:16px;border-radius:5px;background:linear-gradient(135deg,var(--accent),var(--lilac))}
+.chrome .caps{margin-left:auto;display:flex;height:100%}
+.chrome .caps button{width:46px;height:100%;display:grid;place-items:center;color:var(--ink-2)}
+.chrome .caps button:hover{background:rgba(30,36,64,.06)}
+.chrome .caps .close:hover{background:#C42B1C;color:#fff}
+.body{position:relative;z-index:1;display:grid;grid-template-columns:76px 1fr;min-height:0}
+
+.rail{display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 0 14px}
+.rail button{width:60px;padding:9px 0 7px;border-radius:var(--r-md);display:flex;flex-direction:column;align-items:center;gap:3px;font-size:11.5px;color:var(--ink-2);position:relative;transition:background .15s}
+.rail svg{width:20px;height:20px}
+.rail button:hover{background:rgba(255,255,255,.45)}
+.rail button[aria-current=true]{background:var(--glass-strong);color:var(--accent);box-shadow:0 1px 2px rgba(48,58,120,.08)}
+.rail button[aria-current=true]::before{content:"";position:absolute;left:-8px;top:12px;bottom:12px;width:3px;border-radius:3px;background:var(--accent)}
+.rail .n{position:absolute;top:4px;right:8px;min-width:16px;padding:0 4px;border-radius:8px;font-size:10px;line-height:16px;background:var(--red-bg);color:var(--red)}
+.sync-st{margin-top:auto;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:10.5px;color:var(--ink-3);text-align:center;cursor:help}
+.sync-st i{width:8px;height:8px;border-radius:50%;background:#4FAE84;box-shadow:0 0 0 4px rgba(79,174,132,.18)}
+.sync-st.busy i{background:var(--accent);box-shadow:0 0 0 4px rgba(85,102,214,.18);animation:pulse 1s ease-in-out infinite}
+
+/* ========== 3. Main glass panel / top bar ========== */
+.main{margin:0 12px 12px 0;border-radius:var(--r-lg);background:var(--glass);backdrop-filter:blur(30px) saturate(140%);
+  border:1px solid rgba(255,255,255,.7);display:flex;flex-direction:column;min-height:0;padding:18px 24px 0}
+.top{display:flex;align-items:center;gap:var(--s2)}
+.top h1{font:600 22px/1.2 var(--font-d);letter-spacing:.5px}
+.top h1 small{font:400 13px var(--font);color:var(--ink-3);margin-left:10px;letter-spacing:0}
+.seg{display:flex;padding:3px;border-radius:var(--r-pill);background:rgba(30,36,64,.06);margin-left:var(--s4);margin-right:auto}
+.seg button{height:26px;padding:0 14px;border-radius:var(--r-pill);font-size:13px;color:var(--ink-2);display:inline-flex;align-items:center;gap:6px;transition:background .15s,color .15s}
+.seg button:hover{color:var(--ink)}
+.seg button[aria-pressed=true]{background:#fff;color:var(--accent);font-weight:600;box-shadow:0 1px 3px rgba(48,58,120,.14)}
+.seg svg{width:14px;height:14px}
+.btn{height:32px;padding:0 14px;border-radius:var(--r-sm);display:inline-flex;align-items:center;justify-content:center;gap:6px;color:var(--ink-2);white-space:nowrap;
+  background:rgba(255,255,255,.7);border:1px solid var(--line-2);transition:background .15s,color .15s,border-color .15s}
+.btn:hover{background:#fff;color:var(--ink)}
+.btn.primary{background:var(--accent);color:#fff;border-color:transparent}
+.btn.primary:hover{background:var(--accent-2)}
+.btn.ghost{background:none;border-color:transparent}
+.btn.ghost:hover{background:rgba(255,255,255,.7)}
+.btn.sm{height:28px;padding:0 10px;font-size:12.5px}
+.btn svg{width:15px;height:15px}
+.btn.spin svg{animation:spin .9s linear infinite}
+.btn:disabled{opacity:.6}
+
+/* ========== 4. Quick add：雾光胶囊（本稿唯一“大胆”元素） ========== */
+.ai{margin:16px 0 12px;border-radius:var(--r-pill);padding:1.5px;transition:box-shadow .2s var(--ease);
+  background:linear-gradient(100deg,rgba(85,102,214,.55),rgba(156,143,224,.55),rgba(120,170,235,.55))}
+.ai:focus-within{box-shadow:0 0 0 6px rgba(124,132,230,.16),0 10px 30px rgba(85,102,214,.18)}
+.ai-in{display:flex;align-items:center;gap:12px;border-radius:var(--r-pill);background:rgba(255,255,255,.9);padding:5px 6px 5px 18px}
+.ai-in label{font-weight:600;color:var(--accent);white-space:nowrap;font-size:13.5px}
+.ai-in input{flex:1;min-width:0;border:0;background:none;font-size:15px;padding:8px 0;outline:none}
+.ai-in input::placeholder{color:var(--ink-3)}
+.kbd{font-size:11px;color:var(--ink-3);padding:1px 7px;border-radius:6px;background:rgba(30,36,64,.05);box-shadow:inset 0 -1px 0 rgba(30,36,64,.14);white-space:nowrap}
+.qhint{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 5px 0 14px;font-size:12.5px;color:var(--accent);white-space:nowrap}
+.qhint b{font:600 13px var(--font);width:26px;height:26px;display:grid;place-items:center;border-radius:var(--r-pill);color:#fff;background:linear-gradient(100deg,var(--accent),#7B6FD6)}
+.ai-pending{font-size:12px;line-height:20px;color:var(--accent);padding:0 8px;border-radius:var(--r-pill);
+  background:linear-gradient(90deg,var(--accent-soft) 30%,#fff 50%,var(--accent-soft) 70%) 0 0/200% 100%;animation:shimmer 1.2s linear infinite}
+
+/* ========== 5. Filters ========== */
+.filters{display:flex;align-items:center;gap:var(--s2);padding-bottom:var(--s3)}
+.switch{display:flex;align-items:center;gap:8px;color:var(--ink-2);font-size:13px;height:32px;padding:0 6px;border-radius:var(--r-sm)}
+.switch:hover{background:rgba(255,255,255,.5)}
+.switch .t{width:34px;height:20px;border-radius:10px;background:rgba(30,36,64,.18);position:relative;transition:background .2s}
+.switch .t::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .2s var(--ease);box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.switch[aria-checked=true] .t{background:var(--accent)}
+.switch[aria-checked=true] .t::after{transform:translateX(14px)}
+.sep{width:1px;height:18px;background:var(--line);margin:0 4px}
+.sel{height:32px;border-radius:var(--r-sm);border:1px solid var(--line-2);background:rgba(255,255,255,.7);padding:0 6px;font-size:13px;color:var(--ink-2);cursor:pointer}
+.sel:hover{background:#fff}
+.sel.on{color:var(--accent);border-color:rgba(85,102,214,.35);background:#fff}
+.search{margin-left:auto;display:flex;align-items:center;gap:6px;height:32px;width:240px;padding:0 10px;border-radius:var(--r-sm);background:rgba(255,255,255,.7);border:1px solid var(--line-2);color:var(--ink-3)}
+.search:focus-within{background:#fff;border-color:var(--accent)}
+.search input{border:0;background:none;outline:none;flex:1;min-width:0;font-size:13px;color:var(--ink)}
+.classic{display:contents}
+.aiq{display:none;flex:1;gap:var(--s2);align-items:center}
+.aiq input{flex:1;height:32px;border-radius:var(--r-sm);border:1px solid rgba(85,102,214,.35);background:#fff;padding:0 12px;outline:none}
+.aiq input:focus{box-shadow:0 0 0 3px rgba(85,102,214,.14)}
+.filters.ai-on .classic{display:none}
+.filters.ai-on .aiq{display:flex}
+.echo{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:-4px 0 var(--s3);font-size:12px;color:var(--ink-3)}
+.cond{display:inline-flex;align-items:center;gap:2px;padding:0 4px 0 10px;line-height:24px;border-radius:var(--r-pill);background:var(--accent-soft);color:var(--accent);font-size:12px}
+.cond button{width:18px;height:18px;border-radius:50%;color:inherit;line-height:1}
+.cond button:hover{background:rgba(85,102,214,.15)}
+
+/* ========== 6. Shared bits：标记、来源、截止 ========== */
+.content{flex:1;min-height:0;border-top:1px solid var(--line);position:relative}
+.pri{width:4px;height:16px;border-radius:2px;background:var(--accent);flex:none}
+.pri.h{opacity:1}.pri.m{opacity:.45}.pri.l{opacity:.18}
+.src{font-size:10.5px;line-height:18px;padding:0 6px;border-radius:5px;font-weight:600;text-decoration:none;flex:none}
+.src.fs{background:var(--fs-bg);color:var(--fs)}
+.src.zt{background:var(--zt-bg);color:var(--zt)}
+.src:hover{text-decoration:underline}
+.warn{color:var(--amber);cursor:help;flex:none;font-size:13px}
+.chip{font-size:12px;line-height:20px;padding:0 8px;border-radius:var(--r-pill);color:var(--ink-2);background:rgba(30,36,64,.05);white-space:nowrap}
+.chip.req{background:rgba(156,143,224,.16);color:#5D4FB0}
+.chip.st-doing{background:var(--accent-soft);color:var(--accent)}
+.chip.st-shelved{background:rgba(30,36,64,.04);color:var(--ink-3)}
+.chip.who{background:none;padding:0 2px;color:var(--ink-3)}
+.chip.tag{background:none;color:var(--ink-3);padding:0 2px}
+.due{font-size:12.5px;color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.due.over{color:var(--red);background:var(--red-bg);padding:1px 8px;border-radius:var(--r-pill);font-weight:600}
+.due.today{color:var(--accent);background:var(--accent-soft);padding:1px 8px;border-radius:var(--r-pill);font-weight:600}
+.due.soon{color:var(--amber);background:var(--amber-bg);padding:1px 8px;border-radius:var(--r-pill);font-weight:600}
+.due.ok{color:var(--green)}
+
+/* ========== 7. Timeline view（05 交互） ========== */
+.tl{position:absolute;inset:0;display:grid;grid-template-columns:1fr 264px;gap:var(--s5)}
+.list{overflow:auto;padding:0 8px 24px 0;scrollbar-width:thin;scrollbar-color:rgba(85,102,214,.25) transparent}
+.group{position:relative}
+.group::before{content:"";position:absolute;left:15px;top:0;bottom:0;width:2px;border-radius:1px;background:linear-gradient(var(--mist-1),rgba(156,143,224,.45))}
+.ghead{position:sticky;top:0;z-index:2;border-radius:10px;display:flex;align-items:center;gap:10px;padding:14px 0 6px;
+  background:linear-gradient(rgba(240,242,252,.96) 70%,rgba(240,242,252,0));backdrop-filter:blur(6px)}
+.ghead::before{content:"";width:12px;height:12px;flex:none;margin:0 10px 0 10px;border-radius:50%;background:#fff;box-shadow:0 0 0 2px var(--lilac)}
+.ghead h2{font:600 15px/1 var(--font-d);letter-spacing:.04em}
+.ghead .d{font-size:12px;color:var(--ink-3)}
+.ghead .n{font-size:12px;color:var(--ink-2);background:rgba(30,36,64,.06);padding:0 8px;border-radius:9px;line-height:18px}
+.g-over .ghead::before{background:var(--red);box-shadow:0 0 0 4px var(--red-bg)}
+.g-over .ghead h2{color:var(--red)}
+.g-today .ghead::before{background:var(--accent);box-shadow:0 0 0 4px var(--accent-soft)}
+.g-tomorrow .ghead::before{background:#E09A4F;box-shadow:0 0 0 4px var(--amber-bg)}
+.g-new .ghead::before{background:linear-gradient(135deg,var(--accent),var(--lilac));box-shadow:0 0 0 4px rgba(156,143,224,.25)}
+.g-new .ghead h2{color:var(--accent)}
+.g-done .ghead::before{background:var(--green);box-shadow:0 0 0 4px var(--green-bg)}
+.row{position:relative;display:grid;grid-template-columns:32px 1fr auto 52px;align-items:center;column-gap:10px;min-height:46px;padding:4px 8px 4px 0;border-radius:var(--r-md);cursor:pointer;transition:background .15s,box-shadow .15s}
+.row:hover{background:rgba(255,255,255,.8);box-shadow:0 4px 16px -8px rgba(48,58,120,.25)}
+.row.flash{animation:flash 1.6s ease-out}
+.chk{width:20px;height:20px;margin-left:6px;border-radius:50%;background:#F4F6FD;box-shadow:inset 0 0 0 1.5px rgba(85,102,214,.4);display:grid;place-items:center;position:relative;z-index:1;transition:box-shadow .15s,background .2s,transform .2s var(--ease)}
+.chk:hover{box-shadow:inset 0 0 0 2px var(--accent);background:#fff}
+.chk svg{opacity:0;transform:scale(.5);transition:all .2s var(--ease)}
+.chk:disabled{opacity:.4}
+.row.done .chk,.row.checking .chk{background:var(--green);box-shadow:none}
+.row.done .chk svg,.row.checking .chk svg{opacity:1;transform:none}
+.row.checking .chk{transform:scale(1.15)}
+.rmain{display:flex;align-items:center;gap:8px;min-width:0}
+.title{font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;max-width:340px}
+.row.done .title{color:var(--ink-3);text-decoration:line-through;text-decoration-color:rgba(30,36,64,.3)}
+.row.shelved .title{color:var(--ink-3)}
+.row.pending .title{color:var(--ink-3)}
+.chips{display:flex;gap:4px;flex:none;align-items:center}
+.acts{opacity:0;transition:opacity .15s;font-size:12px;color:var(--accent);text-align:right}
+.row:hover .acts,.row:focus-within .acts{opacity:1}
+.empty{padding:48px 0;text-align:center;color:var(--ink-3);font-size:13px}
+
+.side{overflow:auto;padding:14px 0 16px;display:flex;flex-direction:column;gap:var(--s3);scrollbar-width:none}
+.card-g{padding:16px 18px;border-radius:var(--r-lg);background:rgba(255,255,255,.72);border:1px solid rgba(255,255,255,.8)}
+.card-g h3{font:600 14px/1.2 var(--font-d);margin-bottom:2px}
+.card-g .date{font-size:12px;color:var(--ink-3);margin-bottom:8px}
+.stat{display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid var(--line);font-size:13px;color:var(--ink-2)}
+.stat i{width:8px;height:8px;border-radius:50%;background:var(--lilac)}
+.stat b{margin-left:auto;font:600 18px/1 var(--font-d);color:var(--ink);font-variant-numeric:tabular-nums}
+.stat.over i{background:var(--red)}.stat.over b{color:var(--red)}
+.stat.today i{background:var(--accent)}
+.stat.done i{background:var(--green)}
+.card-g p{font-size:12.5px;color:var(--ink-2);margin:4px 0 12px}
+.card-g .seg{margin:0 0 12px;display:flex}
+.card-g .seg button{flex:1;justify-content:center}
+.card-g .btn{width:100%}
+.side .note{font-size:12px;color:var(--ink-3);line-height:1.7;padding:0 4px}
+
+/* ========== 8. Board view（03 交互） ========== */
+.board{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);gap:var(--s3);padding:var(--s3) 0 var(--s4)}
+.lane{display:flex;flex-direction:column;min-height:0;border-radius:var(--r-lg);background:rgba(255,255,255,.38);border:1px solid rgba(255,255,255,.6);transition:background .15s,box-shadow .15s}
+.lane.over{background:rgba(255,255,255,.7);box-shadow:inset 0 0 0 2px rgba(85,102,214,.45)}
+.lane header{display:flex;align-items:center;gap:8px;padding:12px 14px 6px}
+.lane header i{width:8px;height:8px;border-radius:50%}
+.lane h2{font:600 13.5px var(--font-d)}
+.lane header .n{margin-left:auto;font-size:12px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.lane .hint{padding:0 14px 6px;font-size:11.5px;color:var(--ink-3)}
+.cards{flex:1;overflow:auto;padding:4px 8px 12px;display:flex;flex-direction:column;gap:var(--s2);scrollbar-width:thin;scrollbar-color:rgba(85,102,214,.2) transparent}
+.card{position:relative;background:rgba(255,255,255,.88);border-radius:var(--r-md);padding:10px 12px 10px 16px;border:1px solid transparent;cursor:grab;
+  box-shadow:0 1px 2px rgba(48,58,120,.06);transition:border-color .15s,box-shadow .15s,transform .15s}
+.card:hover{border-color:rgba(85,102,214,.25);box-shadow:0 6px 18px -8px rgba(48,58,120,.3)}
+.card.dragging{opacity:.45}
+.card .pri{position:absolute;left:6px;top:12px;bottom:12px;height:auto;width:3px}
+.card .t{display:flex;align-items:flex-start;gap:6px;font-weight:500;line-height:1.45}
+.card .t span{flex:1;min-width:0}
+.card .meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+.card .meta .due{margin-left:auto}
+.card .tags{margin-top:6px;font-size:11.5px;color:var(--ink-3);display:flex;gap:8px}
+.card.pending{border:1px dashed rgba(85,102,214,.45);cursor:default}
+.card.pending .t span{color:var(--ink-3)}
+.card.flash{animation:flash 1.6s ease-out}
+.lane.l-done .card .t span{color:var(--ink-3);text-decoration:line-through;text-decoration-color:rgba(30,36,64,.3)}
+.lane.l-shelved .card{background:rgba(255,255,255,.62)}
+
+.foot{display:flex;align-items:center;gap:var(--s4);height:40px;border-top:1px solid var(--line);font-size:12.5px;color:var(--ink-3)}
+.foot .right{margin-left:auto}
+
+/* ========== 9. Toast ========== */
+.toast{position:absolute;z-index:30;left:50%;bottom:18px;transform:translate(-50%,8px);opacity:0;pointer-events:none;padding:8px 18px;border-radius:var(--r-pill);
+  background:rgba(255,255,255,.92);backdrop-filter:blur(20px);border:1px solid rgba(85,102,214,.25);color:var(--accent);font-size:13px;font-weight:600;
+  box-shadow:0 10px 30px rgba(85,102,214,.22);transition:opacity .2s,transform .2s var(--ease)}
+.toast.show{opacity:1;transform:translate(-50%,0);pointer-events:auto}
+.toast.link{cursor:pointer}
+.toast.link:hover{background:#fff}
+
+/* ========== 10. Overlays：弹窗 / 抽屉 ========== */
+.mask{position:absolute;inset:0;z-index:10;background:rgba(60,70,130,.18);backdrop-filter:blur(6px);display:grid;place-items:center;opacity:0;pointer-events:none;transition:opacity .18s}
+.mask.open{opacity:1;pointer-events:auto}
+.mask.top{z-index:20}
+.dlg{width:600px;max-height:720px;display:flex;flex-direction:column;border-radius:var(--r-lg);background:rgba(255,255,255,.92);backdrop-filter:blur(40px);
+  box-shadow:0 30px 70px rgba(48,58,120,.28);border:1px solid rgba(255,255,255,.9);transform:translateY(8px) scale(.985);transition:transform .22s var(--ease)}
+.mask.open .dlg{transform:none}
+.dlg.sm{width:380px}
+.dlg.wide{width:760px}
+.dlg header{display:flex;align-items:center;gap:10px;padding:18px 24px 6px}
+.dlg h2{font:600 17px var(--font-d)}
+.x{margin-left:auto;width:30px;height:30px;border-radius:8px;color:var(--ink-3);flex:none}
+.x:hover{background:rgba(30,36,64,.06);color:var(--ink)}
+.ai-note{font-size:12px;color:var(--accent);background:var(--accent-soft);padding:2px 10px;border-radius:var(--r-pill)}
+.dlg .bd{padding:12px 24px 8px;overflow:auto}
+.dlg footer{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:12px 24px 20px}
+.dlg footer .left{margin-right:auto;font-size:12px;color:var(--ink-3)}
+.synced{display:flex;align-items:flex-start;gap:8px;margin:4px 0 12px;padding:8px 12px;border-radius:var(--r-sm);background:rgba(30,36,64,.04);font-size:12.5px;color:var(--ink-2)}
+.form{display:grid;grid-template-columns:72px 1fr 60px 1fr;gap:12px 14px;align-items:center}
+.form>label,.lbl{font-size:13px;color:var(--ink-2)}
+.form label i{color:var(--red);font-style:normal;margin-left:2px}
+.form .full{grid-column:2/-1}
+.field{height:34px;border-radius:var(--r-sm);border:1px solid rgba(30,36,64,.14);background:#fff;padding:0 10px;width:100%;outline:none;transition:border-color .15s,box-shadow .15s}
+.field:hover{border-color:rgba(30,36,64,.26)}
+.field:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(85,102,214,.14)}
+.field[readonly]{background:rgba(30,36,64,.035);color:var(--ink-2);border-style:dashed}
+.field.bad{border-color:var(--red);box-shadow:0 0 0 3px var(--red-bg)}
+.field.filled{background:linear-gradient(0deg,rgba(156,143,224,.07),rgba(156,143,224,.07)),#fff}
+textarea.field{height:92px;padding:8px 10px;resize:none;line-height:1.6}
+.err{grid-column:2/-1;margin-top:-8px;font-size:12px;color:var(--red)}
+.help{font-size:12px;color:var(--ink-3)}
+.radios{display:flex;gap:18px;font-size:13.5px}
+.radios label{display:flex;gap:6px;align-items:center;cursor:pointer}
+.radios input,.ck input{accent-color:var(--accent)}
+.tagbox{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-height:34px;border:1px solid rgba(30,36,64,.14);border-radius:var(--r-sm);background:#fff;padding:3px 6px}
+.tagbox:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px rgba(85,102,214,.14)}
+.tg{font-size:12px;background:var(--accent-soft);color:var(--accent);padding:2px 2px 2px 9px;border-radius:6px;display:flex;align-items:center;gap:2px}
+.tg button{color:inherit;width:18px;height:18px;border-radius:4px}
+.tg button:hover{background:rgba(85,102,214,.15)}
+.tagbox input{border:0;outline:none;flex:1;min-width:100px;font-size:12.5px}
+.content-label{align-self:start;padding-top:4px;display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.refine{font-size:12px;color:var(--accent);border:1px solid rgba(85,102,214,.3);border-radius:var(--r-pill);padding:2px 8px;white-space:nowrap;background:#fff}
+.refine:hover{background:var(--accent-soft)}
+.refine:disabled{opacity:.45}
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:var(--s3)}
+.cmp h4{font-size:12.5px;font-weight:600;color:var(--ink-2);margin-bottom:6px}
+.cmp pre{font:13px/1.7 var(--font);white-space:pre-wrap;padding:12px 14px;border-radius:var(--r-md);background:rgba(30,36,64,.04);height:340px;overflow:auto}
+.cmp .new pre{background:linear-gradient(0deg,rgba(156,143,224,.09),rgba(156,143,224,.09)),#fff;border:1px solid rgba(85,102,214,.2)}
+.cmp pre b{color:var(--accent);font-weight:600}
+.hours{display:flex;align-items:center;gap:8px;font-size:14px}
+.hours input{width:80px;text-align:center}
+.range{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
+.range .field{width:150px}
+.md{margin-top:var(--s3);font:12.5px/1.75 var(--mono);white-space:pre-wrap;padding:14px 16px;border-radius:var(--r-md);background:#fff;border:1px solid var(--line);height:330px;overflow:auto;color:var(--ink-2)}
+.md .h{color:var(--accent);font-weight:700}
+.md.loading{color:var(--ink-3)}
+
+/* 设置：右侧抽屉 */
+.drawer{position:absolute;inset:0;z-index:10;background:rgba(60,70,130,.14);opacity:0;pointer-events:none;transition:opacity .2s}
+.drawer.open{opacity:1;pointer-events:auto}
+.sheet{position:absolute;top:0;right:0;bottom:0;width:620px;display:flex;flex-direction:column;background:rgba(250,251,255,.94);backdrop-filter:blur(40px);
+  border-left:1px solid rgba(255,255,255,.9);box-shadow:-20px 0 60px rgba(48,58,120,.2);transform:translateX(24px);transition:transform .24s var(--ease)}
+.drawer.open .sheet{transform:none}
+.sheet header{display:flex;align-items:center;padding:18px 24px 10px;border-bottom:1px solid var(--line)}
+.sheet h2{font:600 18px var(--font-d)}
+.sheet .bd{flex:1;overflow:auto;padding:8px 24px 16px}
+.sheet footer{display:flex;justify-content:flex-end;gap:8px;padding:12px 24px;border-top:1px solid var(--line)}
+.sec{padding:16px 0;border-bottom:1px solid var(--line)}
+.sec:last-child{border-bottom:0}
+.sec-h{display:flex;align-items:center;gap:var(--s2);margin-bottom:var(--s3)}
+.sec-h h3{font:600 14.5px var(--font-d)}
+.sec-h .switch{margin-left:auto}
+.kv{display:grid;grid-template-columns:96px 1fr;gap:10px 12px;align-items:center}
+.tip{display:flex;gap:6px;margin-top:10px;padding:8px 12px;border-radius:var(--r-sm);background:var(--amber-bg);color:var(--amber);font-size:12.5px}
+.test{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px;font-size:12.5px}
+.test .ok{color:var(--green)}.test .ing{color:var(--ink-3)}
+.tbl{padding:12px;border-radius:var(--r-md);background:#fff;border:1px solid var(--line);margin-top:8px}
+.tbl .map{display:grid;grid-template-columns:repeat(3,1fr);gap:8px 10px;margin-top:10px}
+.tbl .map label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--ink-3)}
+.tbl .map .field{height:30px;font-size:13px}
+.tbl .del{font-size:12px;color:var(--red)}
+.tbl .del:hover{text-decoration:underline}
+.ck{display:flex;align-items:center;gap:6px;font-size:13.5px;cursor:pointer}
+.dis{opacity:.45;pointer-events:none}
+
+@keyframes shimmer{from{background-position:100% 0}to{background-position:-100% 0}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{50%{opacity:.4}}
+@keyframes flash{0%,40%{background:rgba(156,143,224,.22)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="window" id="win">
+  <div class="chrome">
+    <span class="logo"></span><span>备忘录 workMemo</span>
+    <div class="caps">
+      <button aria-label="最小化"><svg width="10" height="10"><path d="M0 5h10" stroke="currentColor"/></svg></button>
+      <button aria-label="最大化"><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor"/></svg></button>
+      <button class="close" aria-label="关闭到托盘"><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></button>
+    </div>
+  </div>
+
+  <div class="body">
+    <nav class="rail" aria-label="范围" id="rail">
+      <button data-scope="all" aria-current="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg>全部</button>
+      <button data-scope="task"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="15" rx="3"/><path d="M8 3v4M16 3v4M8 12l2.5 2.5L16 9"/></svg>工作事项</button>
+      <button data-scope="req"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 12h7M9 16h5"/></svg>需求</button>
+      <button data-scope="today"><span class="n" id="todayN"></span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>今日到期</button>
+      <button data-scope="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>已完成</button>
+      <div class="sync-st" id="syncSt" title="飞书 1 张表、禅道 1 个账号，启动时及每 15 分钟自动同步"><i></i><span>已同步<br>09:42</span></div>
+    </nav>
+
+    <section class="main">
+      <div class="top">
+        <h1>备忘录<small id="sub"></small></h1>
+        <div class="seg" role="group" aria-label="视图">
+          <button data-view="timeline" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 4v16"/><circle cx="6" cy="7" r="2" fill="currentColor"/><circle cx="6" cy="17" r="2" fill="currentColor"/><path d="M11 7h9M11 17h7"/></svg>时间线</button>
+          <button data-view="board" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></svg>看板</button>
+        </div>
+        <button class="btn ghost" id="syncBtn" title="上次同步 09:42"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg><span>同步</span></button>
+        <button class="btn ghost" data-summary>生成总结</button>
+        <button class="btn ghost" id="setBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>设置</button>
+        <button class="btn primary" id="newBtn">+ 新建</button>
+      </div>
+
+      <form class="ai" id="quick" autocomplete="off">
+        <div class="ai-in">
+          <label for="aiText">✨ AI 录入</label>
+          <input id="aiText" value="张三飞书说下周三前导出报表加一列，挺急的" placeholder="一句话说清楚：谁、要做什么、什么时候">
+          <span class="kbd" title="随时按 Ctrl K 回到这里">Ctrl K</span>
+          <span class="qhint">回车即保存 · AI 自动补全<b aria-hidden="true">↵</b></span>
+        </div>
+      </form>
+
+      <div class="filters" id="filters">
+        <button class="switch" id="aiToggle" role="switch" aria-checked="false"><span class="t"></span>AI 查询</button>
+        <span class="sep"></span>
+        <div class="classic">
+          <select class="sel" id="fType" aria-label="类型"><option value="">类型：全部</option><option value="task">工作事项</option><option value="req">需求</option></select>
+          <select class="sel" id="fStatus" aria-label="状态"><option value="">状态：全部</option><option value="open">未完成</option><option value="todo">待处理</option><option value="doing">进行中</option><option value="done">已完成</option><option value="shelved">已搁置</option></select>
+          <select class="sel" id="fTag" aria-label="标签"></select>
+          <label class="search"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="fKw" placeholder="搜索标题、内容、提出人" aria-label="关键字"></label>
+        </div>
+        <form class="aiq" id="aiqForm">
+          <input id="aiqText" value="上周张三提的还没做的需求" aria-label="用一句话描述要找的条目">
+          <button class="btn primary" id="aiqBtn">查询</button>
+        </form>
+      </div>
+      <div class="echo" id="echo" hidden></div>
+
+      <div class="content">
+        <div class="tl" id="timeline">
+          <main class="list" id="list" aria-label="按截止时间分组"></main>
+          <aside class="side">
+            <div class="card-g">
+              <h3>今天</h3><p class="date">2026 年 12 月 14 日，周一</p>
+              <div id="stats"></div>
+            </div>
+            <div class="card-g">
+              <h3>生成总结</h3>
+              <p>把已完成和进行中的事项写成一份可直接粘贴的 Markdown。</p>
+              <div class="seg" role="group" aria-label="总结类型" id="miniSeg"><button aria-pressed="true" data-kind="day">日报</button><button aria-pressed="false" data-kind="week">周报</button></div>
+              <button class="btn primary" data-summary id="miniSum">生成今天的日报</button>
+            </div>
+            <p class="note" id="syncNote"></p>
+          </aside>
+        </div>
+        <div class="board" id="board" hidden></div>
+      </div>
+      <footer class="foot"><span id="count"></span><span class="right" id="footHint">点条目可编辑 · 圆圈勾选即完成</span></footer>
+    </section>
+  </div>
+
+  <!-- 编辑 / 新建 -->
+  <div class="mask" id="editMask" role="dialog" aria-modal="true" aria-labelledby="eTitle">
+    <div class="dlg">
+      <header><h2 id="eTitle">编辑备忘</h2><span class="ai-note" id="eNote" hidden></span><button class="x" data-close aria-label="关闭">✕</button></header>
+      <div class="bd">
+        <div class="synced" id="eSynced" hidden></div>
+        <div class="form">
+          <label for="fTitle">标题<i>*</i></label><input class="field full" id="fTitle" maxlength="200">
+          <p class="err" id="fTitleErr" hidden>请填写标题</p>
+          <label>类型</label>
+          <div class="radios full"><label><input type="radio" name="tp" value="task">工作事项</label><label><input type="radio" name="tp" value="req">需求</label></div>
+          <label for="fSt">状态</label><select class="field" id="fSt"><option value="todo">待处理</option><option value="doing">进行中</option><option value="done">已完成</option><option value="shelved">已搁置</option></select>
+          <label for="fPri">优先级</label><select class="field" id="fPri"><option value="h">高</option><option value="m">中</option><option value="l">低</option></select>
+          <label for="fWho" class="reqOnly">提出人</label><input class="field reqOnly" id="fWho">
+          <label for="fCh" class="reqOnly">渠道</label><input class="field reqOnly" id="fCh" list="chs"><datalist id="chs"><option>飞书</option><option>会议</option><option>口头</option><option>禅道</option><option>邮件</option></datalist>
+          <label for="fDue">截止时间</label><input class="field" id="fDue" placeholder="可不填" onfocus="if(!this.readOnly)this.type='date'" onblur="if(!this.value)this.type='text'">
+          <span class="help" id="fDueNote" style="grid-column:3/-1"></span>
+          <label>标签</label>
+          <div class="tagbox full" id="fTags"><input id="fTagIn" placeholder="回车添加" aria-label="添加标签"></div>
+          <div class="content-label"><label for="fBody">内容</label><button class="refine" id="refineBtn" type="button">✨ AI 整理</button></div>
+          <textarea class="field full" id="fBody"></textarea>
+          <label for="fLocal" class="syncOnly">本地备注</label><textarea class="field full syncOnly" id="fLocal" style="height:64px" placeholder="自己的补充写这里，同步不会覆盖"></textarea>
+        </div>
+      </div>
+      <footer><span class="left" id="eMeta"></span><button class="btn" data-close>取消</button><button class="btn primary" id="saveBtn">保存</button></footer>
+    </div>
+  </div>
+
+  <!-- AI 整理预览 -->
+  <div class="mask top" id="refMask" role="dialog" aria-modal="true" aria-labelledby="rTitle">
+    <div class="dlg wide">
+      <header><h2 id="rTitle">AI 整理预览</h2><span class="ai-note">替换后仍需点“保存”才会入库</span><button class="x" data-close aria-label="关闭">✕</button></header>
+      <div class="bd"><div class="cmp"><div><h4>原内容</h4><pre id="rOld"></pre></div><div class="new"><h4>整理后</h4><pre id="rNew"></pre></div></div></div>
+      <footer><button class="btn" data-close>取消</button><button class="btn primary" id="rApply">替换</button></footer>
+    </div>
+  </div>
+
+  <!-- 禅道任务完成：工时 -->
+  <div class="mask top" id="hrMask" role="dialog" aria-modal="true" aria-labelledby="hTitle">
+    <div class="dlg sm">
+      <header><h2 id="hTitle">完成禅道任务</h2><button class="x" data-close aria-label="关闭">✕</button></header>
+      <div class="bd"><p class="help" id="hName" style="margin-bottom:12px"></p>
+        <label class="hours">本次消耗工时 <input class="field" id="hVal" type="number" min="0" step="0.5" value="0"> 小时</label></div>
+      <footer><button class="btn" data-close>取消</button><button class="btn primary" id="hOk">完成并回写</button></footer>
+    </div>
+  </div>
+
+  <!-- 生成总结 -->
+  <div class="mask" id="sumMask" role="dialog" aria-modal="true" aria-labelledby="sTitle">
+    <div class="dlg wide">
+      <header><h2 id="sTitle">生成总结</h2><button class="x" data-close aria-label="关闭">✕</button></header>
+      <div class="bd">
+        <div class="range">
+          <div class="seg" role="group" aria-label="总结类型" id="sumSeg" style="margin:0 8px 0 0"><button data-kind="day" aria-pressed="true">日报</button><button data-kind="week" aria-pressed="false">周报</button></div>
+          <input class="field" type="date" id="sFrom" aria-label="开始日期"><span id="sTo-sep">至</span><input class="field" type="date" id="sTo" aria-label="结束日期">
+          <button class="btn primary" id="sGen" style="margin-left:auto">生成</button>
+        </div>
+        <div class="md" id="sOut">选好日期后点“生成”。已完成按完成时间统计，进行中取当前状态。</div>
+      </div>
+      <footer><span class="left">由 AI 根据条目标题与摘要生成，不会编造工作</span><button class="btn" data-close>关闭</button><button class="btn primary" id="sCopy" disabled>一键复制</button></footer>
+    </div>
+  </div>
+
+  <!-- 设置 -->
+  <div class="drawer" id="setDrawer" role="dialog" aria-modal="true" aria-labelledby="setTitle">
+    <div class="sheet">
+      <header><h2 id="setTitle">设置</h2><button class="x" data-close aria-label="关闭">✕</button></header>
+      <div class="bd">
+        <section class="sec">
+          <div class="sec-h"><h3>AI 模型</h3><span class="help">OpenAI 兼容接口</span></div>
+          <div class="kv">
+            <label class="lbl" for="vendor">预置厂商</label>
+            <select class="field" id="vendor"><option value="deepseek">DeepSeek（默认）</option><option value="qwen">通义千问 Qwen</option><option value="kimi">Kimi</option><option value="custom">自定义</option></select>
+            <label class="lbl" for="baseUrl">Base URL</label><input class="field" id="baseUrl">
+            <label class="lbl" for="model">Model</label><input class="field" id="model">
+            <label class="lbl" for="apiKey">API Key</label><input class="field" id="apiKey" value="sk-****a3f9" placeholder="不修改请保持原样">
+          </div>
+          <p class="tip">⚠ API Key 明文保存在本机数据库中，仅适合个人电脑使用。</p>
+          <div class="test"><span data-test-out></span><button class="btn sm" data-test="AI 模型响应正常（deepseek-flash，0.8 秒）">测试连接</button></div>
+        </section>
+        <section class="sec">
+          <div class="sec-h"><h3>自动同步</h3></div>
+          <div class="kv">
+            <span class="lbl">启动时</span><label class="ck"><input type="checkbox" checked>启动时同步一次</label>
+            <label class="lbl" for="interval">定时间隔</label><span class="ck"><input class="field" id="interval" type="number" min="0" value="15" style="width:90px">分钟<span class="help">（0 = 关闭定时）</span></span>
+          </div>
+        </section>
+        <section class="sec" id="secFs">
+          <div class="sec-h"><h3>飞书多维表格</h3><button class="switch" role="switch" aria-checked="true" data-enable="fsBody"><span class="t"></span>启用</button></div>
+          <div id="fsBody">
+            <div class="kv">
+              <label class="lbl" for="fsId">App ID</label>
+              <input class="field" id="fsId" value="cli_a1b2c3d4e5f6g7h8">
+              <label class="lbl" for="fsSecret">App Secret</label><input class="field" id="fsSecret" value="****k2Qd" placeholder="不修改请保持原样">
+              <label class="lbl" for="fsOpen">我的 open_id</label><input class="field" id="fsOpen" value="ou_xxxxxxxx…" title="该应用下我的 open_id，用来筛出负责人是我的记录">
+              <span class="lbl" style="align-self:start;padding-top:8px">表格列表</span>
+              <div><div id="tables"></div><button class="btn sm" id="addTbl" style="margin-top:8px">+ 添加表格</button></div>
+            </div>
+            <div class="test"><span data-test-out></span><button class="btn sm" data-test="已连接：可读取 1 张表，找到 3 条负责人是我的记录">测试飞书连接</button></div>
+          </div>
+        </section>
+        <section class="sec" id="secZt">
+          <div class="sec-h"><h3>禅道</h3><button class="switch" role="switch" aria-checked="true" data-enable="ztBody"><span class="t"></span>启用</button></div>
+          <div id="ztBody">
+            <div class="kv">
+              <label class="lbl" for="ztUrl">服务器</label><input class="field" id="ztUrl" value="http://zentao.example.com">
+              <label class="lbl" for="ztAcc">账号</label>
+              <input class="field" id="ztAcc" value="demo">
+              <label class="lbl" for="ztPwd">密码</label><input class="field" id="ztPwd" type="password" value="********">
+            </div>
+            <div class="test"><span data-test-out></span><button class="btn sm" data-test="已连接：demo（赵六），指派给我 4 条任务 / Bug">测试禅道连接</button></div>
+          </div>
+          <p class="tip">⚠ 飞书 App Secret、禅道密码同样明文保存在本机数据库中。</p>
+        </section>
+      </div>
+      <footer><button class="btn" data-close>取消</button><button class="btn primary" id="setSave">保存</button></footer>
+    </div>
+  </div>
+
+  <button class="toast" id="toast" tabindex="-1"></button>
+</div>
+
+<script>
+/* ===== 1. 数据（两个视图共用一份） ===== */
+const TODAY = "2026-12-14";
+const SAMPLE = "张三飞书说下周三前导出报表加一列，挺急的";
+let seq = 100;
+const items = [
+  {id:1,title:"客户甲 资料字段核对",type:"req",status:"todo",pri:"h",who:"张三",ch:"会议",due:"2026-12-11",tags:["客户甲"],src:"local",created:"2026-12-09",content:"张三在周会上提：客户甲 新版模板里有两个字段和系统不一致，需要逐项核对。"},
+  {id:2,title:"修复列表页偶发不刷新",type:"task",status:"doing",pri:"h",due:"2026-12-14",tags:["登录"],src:"zentao",ext:"task",extId:"4182",created:"2026-12-08",
+   err:"回写失败：禅道返回 401，登录已过期。请到 设置 › 禅道 重新测试连接，下次同步会自动重试。",content:"列表页偶发不刷新，可稳定复现，疑似缓存问题。"},
+  {id:3,title:"整理周一例会纪要发群里",type:"task",status:"todo",pri:"l",due:"2026-12-14",tags:["例会"],src:"local",created:"2026-12-14",content:""},
+  {id:4,title:"整理本周周报",type:"task",status:"doing",pri:"m",due:"2026-12-15",tags:["发布"],src:"local",created:"2026-12-10",content:"汇总本周完成的事项，标出需要跟进的问题。"},
+  {id:5,title:"统计口径调整",type:"req",status:"doing",pri:"h",who:"王五",ch:"飞书",due:"2026-12-17",tags:["统计"],src:"feishu",ext:"record",extId:"rec8Kd2",created:"2026-12-07",content:"统计口径由按月改为按自然年；历史数据按月平滑过渡。"},
+  {id:6,title:"导出文件显示异常",type:"task",status:"todo",pri:"m",due:"2026-12-18",tags:["报表","Bug"],src:"zentao",ext:"bug",extId:"977",created:"2026-12-11",content:"部分软件打开导出文件显示异常，需排查编码。"},
+  {id:7,title:"列表支持批量导出",type:"task",status:"todo",pri:"m",due:"2026-12-16",tags:["报表"],src:"zentao",ext:"task",extId:"2390",created:"2026-12-10",content:"列表页支持多选，勾选后一次导出。"},
+  {id:8,title:"年度复盘 PPT 初稿",type:"task",status:"todo",pri:"h",due:"2026-12-28",tags:["年终"],src:"feishu",ext:"record",extId:"recP03x",created:"2026-12-01",content:"按“目标 / 结果 / 问题 / 明年计划”四页写初稿，经理审。"},
+  {id:9,title:"首页 Banner 换元旦文案",type:"req",status:"todo",pri:"l",who:"张三",ch:"邮件",due:"2026-12-22",tags:["运营"],src:"local",created:"2026-12-10",content:"元旦活动 Banner 文案和跳转链接，设计稿 12-18 给。"},
+  {id:10,title:"回复王五关于接口限流的邮件",type:"task",status:"done",pri:"m",due:"2026-12-14",tags:["接口"],src:"local",created:"2026-12-12",done:"2026-12-14 10:26",content:""},
+  {id:11,title:"接口日志补全",type:"task",status:"done",pri:"m",due:"2026-12-11",tags:["接口"],src:"zentao",ext:"task",extId:"2344",created:"2026-12-03",done:"2026-12-11 17:40",content:"请求入参、返回结果、处理耗时都落日志。"},
+  {id:12,title:"调研 Tauri 自动更新方案",type:"task",status:"shelved",pri:"l",due:null,tags:["技术预研"],src:"local",created:"2026-11-20",content:"等 MVP 稳定后再看，先不做。"},
+];
+
+/* ===== 2. 工具 ===== */
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const WD = "日一二三四五六";
+const days = d => Math.round((new Date(d) - new Date(TODAY)) / 864e5);
+const md = d => d.slice(5);
+const wd = d => "周" + WD[new Date(d).getDay()];
+const byId = id => items.find(i => i.id === +id);
+const ST = {todo:"待处理",doing:"进行中",done:"已完成",shelved:"已搁置"};
+const PRI = {h:"高",m:"中",l:"低"}, TYPE = {task:"工作事项",req:"需求"}, SRC = {feishu:"飞书",zentao:"禅道"};
+const nowStamp = () => TODAY + " " + new Date().toTimeString().slice(0,5);
+const weekEnd = 7 - (new Date(TODAY).getDay() || 7);           // 到本周日还有几天
+
+function groupOf(i){
+  if (i.pending) return "new";
+  if (i.status === "done") return "done";
+  if (!i.due) return "none";
+  const d = days(i.due);
+  return d < 0 ? "over" : d === 0 ? "today" : d === 1 ? "tomorrow" : d <= weekEnd ? "week" : "later";
+}
+function dueBadge(i){
+  if (i.status === "done") return {cls:"ok", text:(i.done.slice(0,10) === TODAY ? i.done.slice(11) : md(i.done.slice(0,10))) + " 完成"};
+  if (!i.due) return {cls:"", text:"—"};
+  const d = days(i.due);
+  if (i.status === "shelved") return {cls:"", text:md(i.due)};
+  if (d < 0) return {cls:"over", text:`${md(i.due)} · 逾期 ${-d} 天`, tip:`已逾期 ${-d} 天`};
+  if (d === 0) return {cls:"today", text:"今天"};
+  if (d === 1) return {cls:"soon", text:"明天到期"};
+  return {cls:"", text:`${md(i.due)} ${wd(i.due)}`};
+}
+const srcBadge = i => i.src === "local" ? "" :
+  `<a class="src ${i.src === "feishu" ? "fs" : "zt"}" href="#" data-ext title="在${SRC[i.src]}中打开${i.ext === "bug" ? " Bug" : i.ext === "task" ? " 任务" : "记录"} #${esc(i.extId)}">${SRC[i.src]}</a>`;
+const warnBadge = i => i.err ? `<span class="warn" title="${esc(i.err)}" aria-label="同步异常：${esc(i.err)}">⚠</span>` : "";
+const whoText = i => i.type === "req" && i.who ? `${i.who}·${i.ch || "—"}` : "";
+
+/* ===== 3. 筛选（导航范围 + 筛选行 / AI 条件） ===== */
+const state = {view:"timeline", scope:"all", ai:false, conds:[], flash:null};
+function matches(i){
+  if (i.pending) return true;
+  const s = state.scope;
+  if (s === "task" && i.type !== "task" || s === "req" && i.type !== "req") return false;
+  if (s === "today" && !(i.due === TODAY && i.status !== "done")) return false;
+  if (s === "done" && i.status !== "done") return false;
+  if (state.ai) return state.conds.every(c => c.test(i));
+  const t = $("#fType").value, st = $("#fStatus").value, tag = $("#fTag").value, kw = $("#fKw").value.trim();
+  if (t && i.type !== t) return false;
+  if (st === "open" ? ["done","shelved"].includes(i.status) : st && i.status !== st) return false;
+  if (tag && !i.tags.includes(tag)) return false;
+  if (kw && ![i.title, i.content, i.who].some(x => (x || "").includes(kw))) return false;
+  return true;
+}
+const sortKey = (a, b) => (a.due || "9999") .localeCompare(b.due || "9999") || "hml".indexOf(a.pri) - "hml".indexOf(b.pri);
+
+/* ===== 4. 时间线视图 ===== */
+const GROUPS = [
+  ["new","刚刚添加",""],["over","已逾期",""],["today","今天",`${md(TODAY)} ${wd(TODAY)}`],["tomorrow","明天",""],
+  ["week","本周",""],["later","以后",""],["none","无截止",""],["done","已完成","近 7 天"]];
+const CHECK = '<svg width="10" height="8" aria-hidden="true"><path d="M1 4l3 3 5-6" stroke="#fff" stroke-width="1.7" fill="none"/></svg>';
+function rowHtml(i){
+  if (i.pending) return `<div class="row pending" data-id="${i.id}"><button class="chk" disabled aria-label="AI 识别中">${CHECK}</button>
+    <div class="rmain"><span class="pri m" style="opacity:.1"></span><span class="title">${esc(i.title)}</span><span class="ai-pending">✨ AI 识别中…</span></div><span></span><span></span></div>`;
+  const b = dueBadge(i), done = i.status === "done";
+  return `<div class="row ${i.status} ${state.flash === i.id ? "flash" : ""}" data-id="${i.id}" tabindex="0">
+    <button class="chk" data-chk aria-label="${done ? "重新打开" : "标记完成"}" aria-pressed="${done}">${CHECK}</button>
+    <div class="rmain"><span class="pri ${i.pri}" title="优先级 ${PRI[i.pri]}"></span><span class="title">${esc(i.title)}</span>${srcBadge(i)}${warnBadge(i)}
+      <span class="chips"><span class="chip ${i.type === "req" ? "req" : ""}">${TYPE[i.type]}</span>${["doing","shelved"].includes(i.status) ? `<span class="chip st-${i.status}">${ST[i.status]}</span>` : ""}${whoText(i) ? `<span class="chip who">${esc(whoText(i))}</span>` : ""}${i.tags.map(t => `<span class="chip tag">#${esc(t)}</span>`).join("")}</span></div>
+    <span class="due ${b.cls}" ${b.tip ? `title="${b.tip}"` : ""}>${b.text}</span><span class="acts">编辑</span></div>`;
+}
+function renderTimeline(list){
+  const weekRange = `${md(addDays(2))} 至 ${md(addDays(weekEnd))}`;
+  const html = GROUPS.map(([k, name, d]) => {
+    const rows = list.filter(i => groupOf(i) === k).sort(k === "done" ? (a, b) => b.done.localeCompare(a.done) : sortKey);
+    if (!rows.length) return "";
+    const sub = k === "week" ? weekRange : k === "tomorrow" ? `${md(addDays(1))} ${wd(addDays(1))}` : d;
+    return `<section class="group g-${k}"><div class="ghead"><h2>${name}</h2>${sub ? `<span class="d">${sub}</span>` : ""}<span class="n">${rows.length}</span></div>${rows.map(rowHtml).join("")}</section>`;
+  }).join("");
+  $("#list").innerHTML = html || `<p class="empty">没有符合条件的条目。换个筛选条件，或在上方一句话新建。</p>`;
+}
+function addDays(n){ const d = new Date(TODAY); d.setDate(d.getDate() + n); return d.toISOString().slice(0,10); }
+
+/* ===== 5. 看板视图 ===== */
+const LANES = [["todo","待处理","rgba(30,36,64,.3)"],["doing","进行中","var(--accent)"],["done","已完成","var(--green)"],["shelved","已搁置","rgba(30,36,64,.15)"]];
+function cardHtml(i){
+  if (i.pending) return `<article class="card pending" data-id="${i.id}"><div class="t"><span>${esc(i.title)}</span></div><div class="meta"><span class="ai-pending">✨ AI 识别中…</span></div></article>`;
+  const b = dueBadge(i);
+  return `<article class="card ${state.flash === i.id ? "flash" : ""}" data-id="${i.id}" draggable="true" tabindex="0">
+    <span class="pri ${i.pri}" title="优先级 ${PRI[i.pri]}"></span>
+    <div class="t">${srcBadge(i)}<span>${esc(i.title)}</span>${warnBadge(i)}</div>
+    <div class="meta"><span class="chip ${i.type === "req" ? "req" : ""}">${TYPE[i.type]}</span>${whoText(i) ? `<span class="chip who">${esc(whoText(i))}</span>` : ""}<span class="due ${b.cls}" ${b.tip ? `title="${b.tip}"` : ""}>${b.text}</span></div>
+    ${i.tags.length ? `<div class="tags">${i.tags.map(t => `<span>#${esc(t)}</span>`).join("")}</div>` : ""}</article>`;
+}
+function renderBoard(list){
+  $("#board").innerHTML = LANES.map(([st, name, c]) => {
+    const cards = list.filter(i => (i.pending ? "todo" : i.status) === st)
+      .sort((a, b) => (b.fresh || 0) - (a.fresh || 0) || sortKey(a, b));
+    return `<section class="lane l-${st}" data-lane="${st}"><header><i style="background:${c}"></i><h2>${name}</h2><span class="n">${cards.length}</span></header>
+      ${st === "done" ? `<p class="hint">拖到这里即完成，同步条目会回写</p>` : ""}<div class="cards">${cards.map(cardHtml).join("")}</div></section>`;
+  }).join("");
+}
+
+/* ===== 6. 汇总 & 渲染入口 ===== */
+function render(){
+  const list = items.filter(matches);
+  state.view === "timeline" ? renderTimeline(list) : renderBoard(list);
+  const open = items.filter(i => !i.pending && !["done","shelved"].includes(i.status));
+  const over = open.filter(i => i.due && days(i.due) < 0).length, today = open.filter(i => i.due === TODAY).length;
+  $("#sub").textContent = `12月14日 周一 · ${open.length} 项未完成`;
+  $("#todayN").textContent = today || ""; $("#todayN").hidden = !today;
+  $("#stats").innerHTML = [["over","已逾期",over],["today","今天到期",today],["","进行中",open.filter(i => i.status === "doing").length],
+    ["done","今天已完成",items.filter(i => i.status === "done" && i.done.startsWith(TODAY)).length]]
+    .map(([c, l, n]) => `<div class="stat ${c}"><i></i>${l}<b>${n}</b></div>`).join("");
+  const errs = items.filter(i => i.err).length;
+  $("#syncNote").innerHTML = `飞书、禅道 ${$("#syncSt span").textContent.replace("已同步","")} 已同步${errs ? `<br>${errs} 条同步异常，悬停 ⚠ 查看原因` : ""}`;
+  $("#count").textContent = `显示 ${list.length} 条 / 共 ${items.length} 条`;
+  $("#footHint").textContent = state.view === "timeline" ? "点条目编辑 · 圆圈勾选即完成" : "拖动卡片切换状态 · 点卡片编辑";
+  state.flash = null;
+}
+function fillTagOptions(){
+  const all = [...new Set(items.flatMap(i => i.tags))], cur = $("#fTag").value;
+  $("#fTag").innerHTML = `<option value="">标签：全部</option>` + all.map(t => `<option ${t === cur ? "selected" : ""}>${esc(t)}</option>`).join("");
+}
+
+/* ===== 7. 状态变更（含禅道任务工时） ===== */
+function setStatus(i, st){
+  if (i.status === st) return render();
+  if (st === "done" && i.src === "zentao" && i.ext === "task")
+    return openHours(i, h => applyStatus(i, st, `已完成，已回写禅道任务 #${i.extId}（消耗 ${h} 小时）`));
+  applyStatus(i, st, st === "done" && i.src !== "local" ? `已完成，已回写${SRC[i.src]}` : st === "done" ? "已完成" : `已改为“${ST[st]}”`);
+}
+function applyStatus(i, st, msg){
+  i.status = st; i.done = st === "done" ? nowStamp() : null; state.flash = i.id;
+  render(); toast(msg);
+}
+
+/* ===== 8. 快速录入（回车即存 → AI 补全 → 提示） ===== */
+const aiFill = x => x === SAMPLE
+  ? {title:"导出报表加一列", type:"req", pri:"h", who:"张三", ch:"飞书", due:"2026-12-23", tags:["报表"], dueNote:"“下周三” → 12月23日"}
+  : {title:x, type:"task", pri:"m", due:null, tags:[]};
+let compose = false;
+$("#aiText").addEventListener("compositionstart", () => compose = true);
+$("#aiText").addEventListener("compositionend", () => compose = false);
+$("#quick").addEventListener("submit", e => e.preventDefault());
+$("#aiText").addEventListener("keydown", e => {
+  if (e.key !== "Enter" || e.isComposing || compose || e.keyCode === 229) return;
+  e.preventDefault();
+  const x = e.target.value.trim(); if (!x) return;
+  const it = {id:++seq, title:x, raw:x, type:"task", status:"todo", pri:"m", due:null, tags:[], src:"local", created:TODAY, content:"", pending:true, fresh:Date.now()};
+  items.push(it); e.target.value = ""; render();
+  $("#list").scrollTop = 0; $$(".cards")[0]?.scrollTo(0, 0);
+  setTimeout(() => {
+    Object.assign(it, aiFill(x), {pending:false, content:x});
+    fillTagOptions(); state.flash = it.id; render();
+    document.querySelector(`[data-id="${it.id}"]`)?.scrollIntoView({block:"nearest", behavior:"smooth"});
+    toast("✨ 已识别 · 点此修改", () => openEdit(it, true), 5000);
+  }, 1200);
+});
+
+/* ===== 9. 编辑弹窗 ===== */
+let editing = null, tags = [];
+function drawTags(){
+  $$("#fTags .tg").forEach(n => n.remove());
+  $("#fTagIn").insertAdjacentHTML("beforebegin", tags.map((t, k) => `<span class="tg">${esc(t)}<button type="button" data-rm="${k}" aria-label="移除 ${esc(t)}">×</button></span>`).join(""));
+}
+function setType(t){
+  $(`[name=tp][value=${t}]`).checked = true;
+  $$(".reqOnly").forEach(n => n.hidden = t !== "req");
+}
+function openEdit(i, fromAi){
+  editing = i || null;
+  const it = i || {title:"", type:"task", status:"todo", pri:"m", due:null, tags:[], content:"", src:"local"};
+  const synced = it.src !== "local";
+  $("#eTitle").textContent = i ? "编辑备忘" : "新建备忘";
+  $("#eNote").hidden = !fromAi; $("#eNote").textContent = `已从「${it.raw || ""}」自动补全，可直接修改`;
+  $("#eSynced").hidden = !synced;
+  if (synced) $("#eSynced").innerHTML = `${srcBadge(it)}<span>标题、内容、截止时间以${SRC[it.src]}为准，下次同步会覆盖；状态、优先级、标签可改。${it.err ? `<br><span style="color:var(--amber)">⚠ ${esc(it.err)}</span>` : ""}</span>`;
+  $("#fTitle").value = it.title; $("#fTitle").classList.remove("bad"); $("#fTitleErr").hidden = true;
+  setType(it.type); $("#fSt").value = it.status; $("#fPri").value = it.pri;
+  $("#fWho").value = it.who || ""; $("#fCh").value = it.ch || "";
+  $("#fDue").type = it.due ? "date" : "text"; $("#fDue").value = it.due || "";
+  $("#fDueNote").textContent = fromAi && it.dueNote ? it.dueNote : "";
+  tags = [...it.tags]; drawTags();
+  $("#fBody").value = it.content || "";
+  $("#fLocal").value = it.note || "";
+  ["#fTitle","#fBody","#fDue"].forEach(s => $(s).readOnly = synced);
+  $$(".syncOnly").forEach(n => n.hidden = !synced);
+  $("#refineBtn").disabled = synced; $("#refineBtn").title = synced ? "同步条目的内容只读，请写在本地备注" : "整理成 背景 / 目标 / 需求描述 / 验收标准";
+  $$("#fTitle,#fPri,#fWho,#fCh,#fDue,#fBody").forEach(n => n.classList.toggle("filled", !!fromAi && !!n.value));
+  $("#eMeta").textContent = i ? `创建于 ${it.created}${it.done ? ` · 完成于 ${it.done}` : ""}` : "仅标题必填";
+  openOverlay("#editMask"); setTimeout(() => $(synced ? "#fSt" : "#fTitle").focus(), 60);
+}
+$("#editMask").addEventListener("change", e => { if (e.target.name === "tp") setType(e.target.value); });
+$("#fTagIn").addEventListener("keydown", e => {
+  if (e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault(); const v = e.target.value.trim();
+  if (v && !tags.includes(v)) tags.push(v); e.target.value = ""; drawTags();
+});
+$("#fTags").addEventListener("click", e => { const b = e.target.closest("[data-rm]"); if (b){ tags.splice(+b.dataset.rm, 1); drawTags(); } });
+$("#saveBtn").onclick = () => {
+  const title = $("#fTitle").value.trim();
+  if (!title){ $("#fTitle").classList.add("bad"); $("#fTitleErr").hidden = false; return $("#fTitle").focus(); }
+  const isNew = !editing, it = editing || {id:++seq, src:"local", status:"todo", created:TODAY, fresh:Date.now()};
+  const type = $("[name=tp]:checked").value;
+  Object.assign(it, {title, type, pri:$("#fPri").value, tags:[...tags], who:type === "req" ? $("#fWho").value.trim() : "", ch:type === "req" ? $("#fCh").value.trim() : "",
+    due:$("#fDue").value || null, content:$("#fBody").value, note:$("#fLocal").value});
+  if (isNew) items.push(it);
+  closeOverlay("#editMask"); fillTagOptions();
+  const st = $("#fSt").value;
+  if (st !== it.status) setStatus(it, st); else { state.flash = it.id; render(); toast(isNew ? "已新建" : "已保存"); }
+};
+
+/* ===== 10. AI 整理 ===== */
+function refined(){
+  const t = $("#fTitle").value.trim(), body = $("#fBody").value.trim(), who = $("#fWho").value.trim(), ch = $("#fCh").value.trim();
+  if (t === "导出报表加一列") return "【背景】\n张三在飞书提出：导出报表需要加一列，比较急。\n\n【目标】\n导出报表新增一列，下周三（12 月 23 日）前完成。\n\n【需求描述】\n1. 在导出报表末尾新增一列，列名：待补充。\n2. 数据来源与计算口径：待补充。\n3. 历史数据是否回填：待补充。\n\n【验收标准】\n1. 导出文件包含新增列，列名与需求方确认一致。\n2. 新增列数据与系统页面展示一致。\n3. 不影响原有列的顺序与格式。";
+  return `【背景】\n${who ? `${who}${ch ? `通过${ch}` : ""}提出：` : ""}${body || t}\n\n【目标】\n${t}\n\n【需求描述】\n${body || "待补充"}\n\n【验收标准】\n1. 待补充（原文未写明验收口径）`;
+}
+$("#refineBtn").onclick = () => {
+  $("#rOld").textContent = $("#fBody").value || "（空）";
+  $("#rNew").innerHTML = '<span class="ai-pending">✨ AI 整理中…</span>';
+  openOverlay("#refMask"); $("#rApply").disabled = true;
+  setTimeout(() => { $("#rNew").innerHTML = esc(refined()).replace(/【(.+?)】/g, "<b>【$1】</b>"); $("#rApply").disabled = false; }, 900);
+};
+$("#rApply").onclick = () => { $("#fBody").value = $("#rNew").textContent; closeOverlay("#refMask"); $("#fBody").focus(); toast("已替换内容，记得保存"); };
+
+/* ===== 11. 禅道工时 ===== */
+let hoursCb = null;
+function openHours(i, cb){
+  hoursCb = cb; $("#hName").textContent = `#${i.extId} ${i.title}`; $("#hVal").value = 0;
+  openOverlay("#hrMask"); setTimeout(() => $("#hVal").select(), 60);
+}
+$("#hOk").onclick = () => { const cb = hoursCb; hoursCb = null; closeOverlay("#hrMask"); cb(+$("#hVal").value || 0); };
+
+/* ===== 12. 生成总结 ===== */
+let sumKind = "day";
+function setKind(k){
+  sumKind = k;
+  $$("#sumSeg button,#miniSeg button").forEach(b => b.setAttribute("aria-pressed", b.dataset.kind === k));
+  $("#sFrom").value = k === "day" ? TODAY : addDays(1 - (new Date(TODAY).getDay() || 7));
+  $("#sTo").value = TODAY; $("#sTo").hidden = $("#sTo-sep").hidden = k === "day";
+  $("#miniSum").textContent = k === "day" ? "生成今天的日报" : "生成本周周报";
+}
+function summary(){
+  const from = $("#sFrom").value, to = $("#sTo").hidden ? from : $("#sTo").value;
+  const done = items.filter(i => i.status === "done" && i.done.slice(0,10) >= from && i.done.slice(0,10) <= to);
+  const doing = items.filter(i => i.status === "doing");
+  const risk = items.filter(i => i.err || (i.due && days(i.due) < 0 && !["done","shelved"].includes(i.status)));
+  const tag = i => i.src === "local" ? "" : i.src === "zentao" ? `（禅道 #${i.extId}）` : "（飞书）";
+  const head = sumKind === "day" ? `# 日报 · ${from}（${wd(from)}）` : `# 周报 · ${from} 至 ${to}`;
+  const lines = [head, "", "## 已完成", ...(done.length ? done.map(i => `- ${i.title}${tag(i)}`) : ["- 暂无"]), "",
+    "## 进行中", ...doing.map(i => `- ${i.title}${tag(i)}${i.due ? `，${i.due === TODAY ? "今天" : md(i.due)}到期` : ""}`), "",
+    "## 风险与下一步", ...risk.map(i => i.err ? `- ${i.title}：禅道回写失败（登录过期），今天重新登录后重试` : `- ${i.title} 已逾期 ${-days(i.due)} 天，今天找${i.who || "相关人"}确认后推进`),
+    ...items.filter(i => i.due === addDays(1) && i.status !== "done").map(i => `- 明天到期：${i.title}`)];
+  return lines.join("\n");
+}
+$("#sGen").onclick = () => {
+  const out = $("#sOut"); out.classList.add("loading"); out.innerHTML = '<span class="ai-pending">✨ 正在生成…</span>'; $("#sCopy").disabled = true;
+  setTimeout(() => {
+    out.classList.remove("loading");
+    out.innerHTML = esc(summary()).replace(/^(#+ .*)$/gm, '<span class="h">$1</span>');
+    $("#sCopy").disabled = false;
+  }, 900);
+};
+$("#sCopy").onclick = () => { navigator.clipboard?.writeText($("#sOut").textContent).catch(() => {}); toast("已复制到剪贴板，可直接粘贴"); };
+$$("#sumSeg button").forEach(b => b.onclick = () => setKind(b.dataset.kind));
+$$("#miniSeg button").forEach(b => b.onclick = () => setKind(b.dataset.kind));
+$$("[data-summary]").forEach(b => b.addEventListener("click", () => { openOverlay("#sumMask"); if (b.id === "miniSum") $("#sGen").click(); }));
+
+/* ===== 13. 设置 ===== */
+const VENDORS = {deepseek:["https://api.deepseek.com","deepseek-flash"], qwen:["https://dashscope.aliyuncs.com/compatible-mode/v1","qwen3.8-flash"], kimi:["https://api.moonshot.cn/v1","kimi-k3"]};
+$("#vendor").onchange = e => { const v = VENDORS[e.target.value]; if (v){ $("#baseUrl").value = v[0]; $("#model").value = v[1]; } };
+$("#vendor").onchange({target:$("#vendor")});
+const TBL = `<div class="tbl"><input class="field" value="https://example.feishu.cn/base/BascnQ8xY2?table=tblMy7pK" aria-label="表格 URL 或 app_token+table_id">
+  <div class="map">${[["负责人字段","负责人"],["状态字段","状态"],["完成值","已完成"],["标题字段","任务名"],["内容字段","描述"],["截止字段","截止日期"]]
+  .map(([l, v]) => `<label>${l}<input class="field" value="${v}"></label>`).join("")}</div>
+  <div style="text-align:right;margin-top:8px"><button class="del" data-del-tbl>删除此表</button></div></div>`;
+$("#tables").innerHTML = TBL;
+$("#addTbl").onclick = () => { $("#tables").insertAdjacentHTML("beforeend", TBL.replace(/value="https[^"]*"/, 'value="" placeholder="粘贴 feishu.cn/base/ 开头的表格链接"')); };
+$("#tables").addEventListener("click", e => { if (e.target.matches("[data-del-tbl]")) e.target.closest(".tbl").remove(); });
+$$("[data-test]").forEach(b => b.onclick = () => {
+  const out = b.previousElementSibling; out.className = "ing"; out.textContent = "连接中…"; b.disabled = true;
+  setTimeout(() => { out.className = "ok"; out.textContent = "✓ " + b.dataset.test; b.disabled = false; }, 800);
+});
+$$("[data-enable]").forEach(sw => sw.onclick = () => {
+  const on = sw.getAttribute("aria-checked") !== "true"; sw.setAttribute("aria-checked", on);
+  $("#" + sw.dataset.enable).classList.toggle("dis", !on);
+});
+$("#setBtn").onclick = () => openOverlay("#setDrawer");
+$("#setSave").onclick = () => { closeOverlay("#setDrawer"); toast("设置已保存，定时同步已按新间隔重置"); };
+
+/* ===== 14. 同步 ===== */
+$("#syncBtn").onclick = function(){
+  this.disabled = true; this.classList.add("spin"); this.querySelector("span").textContent = "同步中…";
+  $("#syncSt").classList.add("busy"); $("#syncSt span").innerHTML = "同步中";
+  setTimeout(() => {
+    const t = new Date().toTimeString().slice(0,5);
+    this.disabled = false; this.classList.remove("spin"); this.querySelector("span").textContent = "同步"; this.title = "上次同步 " + t;
+    $("#syncSt").classList.remove("busy"); $("#syncSt span").innerHTML = `已同步<br>${t}`;
+    render(); toast("同步完成：新增 0 · 更新 2 · 完成 0 · 移除 0；禅道 1 条回写仍失败");
+  }, 1600);
+};
+
+/* ===== 15. 覆盖层 / Toast / 全局事件 ===== */
+const stack = [];
+function openOverlay(s){ const el = $(s); if (!stack.includes(el)) stack.push(el); el.classList.add("open"); }
+function closeOverlay(s){
+  const el = s ? $(s) : stack[stack.length - 1]; if (!el) return;
+  el.classList.remove("open"); stack.splice(stack.indexOf(el), 1);
+  if (el.id === "hrMask" && hoursCb){ hoursCb = null; render(); }   // 取消工时 = 不改状态（看板拖动自动回位）
+}
+document.addEventListener("click", e => {
+  if (e.target.closest("[data-close]")) closeOverlay("#" + e.target.closest(".mask,.drawer").id);
+  else if (e.target.matches(".mask,.drawer")) closeOverlay("#" + e.target.id);
+});
+let tTimer, tCb;
+function toast(msg, cb, ms = 2600){
+  const t = $("#toast"); t.textContent = msg; tCb = cb; t.classList.toggle("link", !!cb); t.classList.add("show");
+  clearTimeout(tTimer); tTimer = setTimeout(() => t.classList.remove("show"), ms);
+}
+$("#toast").onclick = () => { if (tCb){ $("#toast").classList.remove("show"); tCb(); } };
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && stack.length){ e.preventDefault(); closeOverlay(); }
+  if (e.ctrlKey && e.key.toLowerCase() === "k"){ e.preventDefault(); $("#aiText").focus(); $("#aiText").select(); }
+  if (e.key === "Enter" && e.target.matches(".row,.card")) openEdit(byId(e.target.dataset.id));
+});
+
+// 时间线：勾选完成 / 点行编辑 ；来源小标不触发编辑
+$(".content").addEventListener("click", e => {
+  if (e.target.closest("[data-ext]")){ e.preventDefault(); return toast("将在浏览器中打开外部链接"); }
+  const host = e.target.closest("[data-id]"); if (!host) return;
+  const i = byId(host.dataset.id); if (!i || i.pending) return;
+  if (e.target.closest("[data-chk]")){
+    if (i.status === "done") return setStatus(i, "todo");
+    host.classList.add("checking"); setTimeout(() => setStatus(i, "done"), 260);
+  } else openEdit(i);
+});
+
+// 看板：拖放切换状态
+let dragId = null;
+$("#board").addEventListener("dragstart", e => { const c = e.target.closest(".card"); dragId = c.dataset.id; c.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; });
+$("#board").addEventListener("dragend", e => { e.target.classList?.remove("dragging"); $$(".lane.over").forEach(l => l.classList.remove("over")); });
+$("#board").addEventListener("dragover", e => { const l = e.target.closest(".lane"); if (!l) return; e.preventDefault();
+  $$(".lane.over").forEach(x => x !== l && x.classList.remove("over")); l.classList.add("over"); });
+$("#board").addEventListener("drop", e => { const l = e.target.closest(".lane"); if (!l || !dragId) return; e.preventDefault();
+  l.classList.remove("over"); setStatus(byId(dragId), l.dataset.lane); dragId = null; });
+
+// 视图切换 / 导航范围 / 筛选
+$$(".top .seg button").forEach(b => b.onclick = () => {
+  state.view = b.dataset.view;
+  $$(".top .seg button").forEach(x => x.setAttribute("aria-pressed", x === b));
+  $("#timeline").hidden = state.view !== "timeline"; $("#board").hidden = state.view !== "board"; render();
+});
+$("#rail").addEventListener("click", e => { const b = e.target.closest("[data-scope]"); if (!b) return;
+  state.scope = b.dataset.scope; $$("#rail [data-scope]").forEach(x => x.setAttribute("aria-current", x === b)); render(); });
+["#fType","#fStatus","#fTag"].forEach(s => $(s).addEventListener("change", e => { e.target.classList.toggle("on", !!e.target.value); render(); }));
+$("#fKw").addEventListener("input", render);
+$("#newBtn").onclick = () => openEdit(null);
+
+// AI 查询：自然语言 → 条件 chips（可逐个删除）
+$("#aiToggle").onclick = () => {
+  state.ai = $("#aiToggle").getAttribute("aria-checked") !== "true";
+  $("#aiToggle").setAttribute("aria-checked", state.ai); $("#filters").classList.toggle("ai-on", state.ai);
+  if (!state.ai){ state.conds = []; drawConds(); } else $("#aiqText").focus();
+  render();
+};
+function parseQuery(q){
+  if (q === "上周张三提的还没做的需求") return [
+    {label:"类型：需求", test:i => i.type === "req"},
+    {label:"提出人：张三", test:i => i.who === "张三"},
+    {label:"创建于 12-07 至 12-13", test:i => i.created >= "2026-12-07" && i.created <= "2026-12-13"},
+    {label:"状态：未完成", test:i => ["todo","doing"].includes(i.status)}];
+  return [{label:`关键字：${q}`, test:i => [i.title, i.content, i.who].some(x => (x || "").includes(q))}];
+}
+function drawConds(){
+  $("#echo").hidden = !state.ai || !state.conds.length;
+  $("#echo").innerHTML = "AI 解析为" + state.conds.map((c, k) => `<span class="cond">${esc(c.label)}<button data-cond="${k}" aria-label="移除条件 ${esc(c.label)}">×</button></span>`).join("") + "<span>可删除条件后自动重新筛选</span>";
+}
+$("#aiqForm").addEventListener("submit", e => {
+  e.preventDefault(); const q = $("#aiqText").value.trim(); if (!q) return;
+  $("#aiqBtn").textContent = "解析中…"; $("#aiqBtn").disabled = true;
+  setTimeout(() => { state.conds = parseQuery(q); drawConds(); render(); $("#aiqBtn").textContent = "查询"; $("#aiqBtn").disabled = false; }, 600);
+});
+$("#echo").addEventListener("click", e => { const b = e.target.closest("[data-cond]"); if (!b) return; state.conds.splice(+b.dataset.cond, 1); drawConds(); render(); });
+
+/* ===== 启动 ===== */
+fillTagOptions(); setKind("day"); render();
+</script>
+</body>
+</html>
