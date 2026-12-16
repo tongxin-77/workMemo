@@ -1,6 +1,8 @@
 //! 禅道 RESTful API v1（设计文档 13.5，Q7：18.x+）。v1 没有“指派给我”接口：
 //! 只遍历设置中所选的项目：项目 → 未关闭的执行 → 任务，以及项目 → Bug（`GET /projects/{id}/bugs`，按 Bug 自身的 project 过滤），
 //! 再按 assignedTo == 我的账号过滤。列表形状已于 2026-12-15 对照真实禅道只读核实（见 13.5）；
+//! finish 需要 realStarted，未开始的任务取当前时间（2026-12-15 经用户在真实禅道上遇到的报错确认）；
+//! v1 返回的日期时间为 UTC ISO（`2026-12-15T10:08:12Z`，2026-12-15 在真实禅道确认），带回前换算为本地 `YYYY-MM-DD HH:MM:SS`；
 //! 未核实：finish 是否接受 0 或小数工时、external_url 格式。
 
 use std::collections::{HashMap, HashSet};
@@ -78,6 +80,37 @@ fn id_of(v: &Value) -> Option<i64> {
 fn date_of(v: &Value) -> Option<String> {
     let s = v.as_str()?.get(..10)?;
     crate::ai::is_date(s).then(|| s.to_string())
+}
+
+/// 禅道日期时间 → 本地 `YYYY-MM-DD HH:MM:SS`（与 finishedDate 同格式同时区）：
+/// UTC ISO（`2026-12-15T10:08:12Z`，可带小数秒）按 offset（本地相对 UTC 的秒数）换算；已是 `YYYY-MM-DD HH:MM:SS` 的原样返回；
+/// 空 / `0000-00-00…` / 无法解析 → None
+fn local_datetime(s: &str, offset: i64) -> Option<String> {
+    let s = s.trim();
+    let n = |a: usize, b: usize| s.get(a..b).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok());
+    let (y, mo, d, h, mi, se) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    if y == 0 || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    match s.as_bytes()[10] {
+        b' ' if s.len() == 19 => return Some(s.to_string()),
+        b'T' if s.ends_with('Z') => {}
+        _ => return None,
+    }
+    // 公历日期 ↔ 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil / civil_from_days）
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let (era, yoe) = (yy.div_euclid(400), yy.rem_euclid(400));
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    let t = days * 86400 + h * 3600 + mi * 60 + se + offset;
+    let (z, sec) = (t.div_euclid(86400) + 719468, t.rem_euclid(86400));
+    let (era, doe) = (z.div_euclid(146097), z.rem_euclid(146097));
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, mo) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    Some(format!("{y:04}-{mo:02}-{d:02} {:02}:{:02}:{:02}", sec / 3600, sec % 3600 / 60, sec % 60))
 }
 
 /// HTML 转纯文本：块级标签换行，去掉其余标签，解常见实体，压缩空行
@@ -344,14 +377,28 @@ impl Client {
         }
     }
 
-    /// POST /tasks/{id}/finish {currentConsumed, finishedDate, comment}
-    pub async fn finish_task(&self, id: &str, hours: f64, now: &str) -> Result<(), WbError> {
-        let body = json!({"currentConsumed": hours, "finishedDate": now, "comment": "由 workMemo 标记完成"});
+    /// POST /tasks/{id}/finish {currentConsumed, left: 0, realStarted, finishedDate, comment}。
+    /// 先 GET /tasks/{id}：禅道中已是 done / closed / cancel（如本地重新打开后再完成）→ 不再 finish，视为回写成功（禅道中已是完成状态，无需回写）。
+    /// 禅道要求 realStarted 非空（未开始的任务否则 400「实际开始不能为空」）：带回已有的 realStarted，换算为本地时间
+    /// （API 返回 UTC ISO，原样带回时禅道按字符串比较报「实际完成不能小于实际开始」），且不晚于 now；
+    /// 未开始（空 / null / 0000-00-00…）或读取失败时取当前时间。offset 为本地相对 UTC 的秒数。不发 consumed（总消耗，会覆盖已记录工时）
+    pub async fn finish_task(&self, id: &str, hours: f64, now: &str, offset: i64) -> Result<(), WbError> {
+        let task = self.get(&format!("/tasks/{id}")).await.ok();
+        if task.as_ref().is_some_and(|t| matches!(code_of(&t["status"]).as_str(), "done" | "closed" | "cancel")) {
+            return Ok(());
+        }
+        let started = task.and_then(|t| local_datetime(t["realStarted"].as_str()?, offset));
+        let started = started.filter(|s| s.as_str() <= now).unwrap_or_else(|| now.to_string());
+        let body = json!({"currentConsumed": hours, "left": 0, "realStarted": started, "finishedDate": now, "comment": "由 workMemo 标记完成"});
         self.write(&format!("/tasks/{id}/finish"), body).await
     }
 
-    /// POST /bugs/{id}/resolve {resolution: fixed, resolvedBuild: trunk, resolvedDate}
+    /// POST /bugs/{id}/resolve {resolution: fixed, resolvedBuild: trunk, resolvedDate}；
+    /// 先 GET /bugs/{id}，禅道中已是 resolved / closed → 不再 resolve，视为回写成功（读取失败时照常 resolve）
     pub async fn resolve_bug(&self, id: &str, now: &str) -> Result<(), WbError> {
+        if self.get(&format!("/bugs/{id}")).await.is_ok_and(|b| matches!(code_of(&b["status"]).as_str(), "resolved" | "closed")) {
+            return Ok(());
+        }
         let body = json!({"resolution": "fixed", "resolvedBuild": "trunk", "resolvedDate": now});
         self.write(&format!("/bugs/{id}/resolve"), body).await
     }
@@ -377,5 +424,20 @@ mod tests {
         assert_eq!(date_of(&json!("0000-00-00")), None);
         assert_eq!(date_of(&json!("2026-12-20 00:00:00")).as_deref(), Some("2026-12-20"));
         assert_eq!(date_of(&Value::Null), None);
+    }
+
+    #[test]
+    fn local_datetime_normalizes_zentao_times() {
+        const CST: i64 = 8 * 3600;
+        assert_eq!(local_datetime("2026-12-15T10:08:12Z", CST).as_deref(), Some("2026-12-15 18:08:12"));
+        assert_eq!(local_datetime("2026-12-15T10:08:12.000Z", CST).as_deref(), Some("2026-12-15 18:08:12"));
+        assert_eq!(local_datetime("2026-12-31T20:00:00Z", CST).as_deref(), Some("2027-01-01 04:00:00"), "跨年");
+        assert_eq!(local_datetime("2028-02-28T23:30:00Z", CST).as_deref(), Some("2028-02-29 07:30:00"), "闰日");
+        assert_eq!(local_datetime("2026-03-01T02:00:00Z", -5 * 3600).as_deref(), Some("2026-02-28 21:00:00"), "负时区跨月");
+        assert_eq!(local_datetime("2026-12-15T10:08:12Z", 0).as_deref(), Some("2026-12-15 10:08:12"));
+        assert_eq!(local_datetime("2026-12-10 09:00:00", CST).as_deref(), Some("2026-12-10 09:00:00"), "已是本地格式");
+        for bad in ["", "0000-00-00 00:00:00", "0000-00-00T00:00:00Z", "2026-12-15", "2026-12-15T10:08:12+08:00", "abc"] {
+            assert_eq!(local_datetime(bad, CST), None, "{bad}");
+        }
     }
 }

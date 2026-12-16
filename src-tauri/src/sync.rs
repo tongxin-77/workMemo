@@ -481,9 +481,9 @@ pub fn set_consumed(conn: &Connection, id: i64, hours: f64) -> Result<(), String
 /// 对一条待回写的条目调用远端；成功清空 pending_writeback 与回写错误，失败写 sync_error（保留本地已完成，下次同步重试）。
 /// 返回 Err(原因) 表示回写失败（已记录在条目上）
 pub async fn flush(db: &Db, remotes: &Remotes, id: i64) -> Result<(), String> {
-    let (m, now): (Memo, String) = {
+    let (m, now, offset): (Memo, String, i64) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        (db::get_memo(&conn, id)?, local_now(&conn)?)
+        (db::get_memo(&conn, id)?, local_now(&conn)?, tz_offset(&conn)?)
     };
     let Some(pending) = m.pending_writeback.as_deref().filter(|_| m.status == "done" && m.is_synced()) else { return Ok(()) };
     let hours = serde_json::from_str::<serde_json::Value>(pending).ok().and_then(|v| v["consumed"].as_f64()).unwrap_or(0.0);
@@ -493,7 +493,7 @@ pub async fn flush(db: &Db, remotes: &Remotes, id: i64) -> Result<(), String> {
             None => Err(format!("{WB_FAIL}禅道未启用或配置不完整")),
             Some(cfg) => {
                 let c = zentao::Client::new(cfg)?;
-                let r = if ty == "bug" { c.resolve_bug(&ext, &now).await } else { c.finish_task(&ext, hours, &now).await };
+                let r = if ty == "bug" { c.resolve_bug(&ext, &now).await } else { c.finish_task(&ext, hours, &now, offset).await };
                 r.map_err(|e| match e {
                     WbError::Rejected(m) => format!("{WB_REJECTED}（{m}）"),
                     WbError::Other(m) => format!("{WB_FAIL}{m}"),
@@ -802,8 +802,25 @@ mod tests {
                 ("POST", p) if s["down"] == true && (p.ends_with("/finish") || p.ends_with("/resolve")) => {
                     (500, json!({"error": "服务器内部错误"}))
                 }
+                ("GET", p) if p.starts_with("/tasks/") => match task_of(&s, &seg(p)) {
+                    Some(t) => (200, t),
+                    None => (404, json!({"error": "任务不存在"})),
+                },
+                ("GET", p) if p.starts_with("/bugs/") => match s["bugs"].as_array().unwrap().iter().find(|b| b["id"].to_string() == seg(p)) {
+                    Some(b) => (200, b.clone()),
+                    None => (404, json!({"error": "Bug 不存在"})),
+                },
                 ("POST", p) if p.ends_with("/finish") => {
-                    if r.body["currentConsumed"].as_f64().unwrap_or(0.0) <= 0.0 {
+                    // 与真实禅道一致：未开始的任务（realStarted 为空 / 0000-00-00…）finish 必须带非空 realStarted
+                    let started = |v: &Value| v.as_str().is_some_and(|x| !x.is_empty() && !x.starts_with("0000"));
+                    let never = task_of(&s, &seg(p)).is_some_and(|t| !started(&t["realStarted"]));
+                    let (fin, st) = (r.body["finishedDate"].as_str().unwrap_or(""), r.body["realStarted"].as_str().unwrap_or(""));
+                    if never && !started(&r.body["realStarted"]) {
+                        (400, json!({"error": ["实际开始不能为空"]}))
+                    } else if fin < st {
+                        // 与真实禅道一致：按字符串比较（"2026-12-15 18:12:00" < "2026-12-15T10:08:12Z"）
+                        (400, json!({"error": ["实际完成不能小于实际开始"]}))
+                    } else if r.body["currentConsumed"].as_f64().unwrap_or(0.0) <= 0.0 {
                         (400, json!({"error": "『本次消耗』应当大于『0』。"}))
                     } else {
                         (200, json!({"id": 1, "status": "done"}))
@@ -813,6 +830,10 @@ mod tests {
                 _ => (404, json!({"error": format!("no route {path}")})),
             }
         })
+    }
+
+    fn task_of(s: &Value, id: &str) -> Option<Value> {
+        s["tasks"].as_object()?.values().flat_map(|a| a.as_array().cloned().unwrap_or_default()).find(|t| t["id"].to_string() == id)
     }
 
     fn zentao_data() -> Value {
@@ -829,10 +850,10 @@ mod tests {
             },
             "tasks": {
                 "11": [
-                    {"id": 101, "name": "任务A", "assignedTo": "demo", "status": "doing", "deadline": "2026-12-20", "desc": "<p>做&nbsp;A</p>"},
+                    {"id": 101, "name": "任务A", "assignedTo": "demo", "status": "doing", "deadline": "2026-12-20", "desc": "<p>做&nbsp;A</p>", "realStarted": "2026-12-10T01:00:00Z"},
                     {"id": 102, "name": "别人的", "assignedTo": "lisi", "status": "wait", "deadline": null, "desc": ""},
                     {"id": 103, "name": "已取消的", "assignedTo": {"account": "demo", "realname": "赵六"}, "status": "cancel", "deadline": "", "desc": ""},
-                    {"id": 104, "name": "任务D", "assignedTo": {"account": "demo"}, "status": "wait", "deadline": "0000-00-00", "desc": ""}
+                    {"id": 104, "name": "任务D", "assignedTo": {"account": "demo"}, "status": "wait", "deadline": "0000-00-00", "desc": "", "realStarted": "0000-00-00 00:00:00"}
                 ],
                 "12": [{"id": 120, "name": "已关执行里的", "assignedTo": "demo", "status": "wait"}],
                 "21": [{"id": 210, "name": "已关项目里的", "assignedTo": "demo", "status": "wait"}],
@@ -1069,6 +1090,96 @@ mod tests {
         let bad = ZentaoCfg { account: "tx2".into(), password: "wrong".into(), ..zt_cfg(&srv.base, &[]) };
         let err = run(zentao::Client::new(&bad).unwrap().me()).unwrap_err();
         assert!(err.contains("禅道登录失败"), "{err}");
+    }
+
+    #[test]
+    fn zentao_finish_sends_real_started() {
+        let _s = serial();
+        let srv = zentao_server(Arc::new(StdMutex::new(zentao_data())));
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        let done = |ty: &str, id: &str, h: f64| {
+            let m = by_ext(&db, ty, id).id;
+            let c = db.lock().unwrap();
+            db::set_memo_status(&c, m, "done").unwrap();
+            set_consumed(&c, m, h).unwrap();
+            m
+        };
+        // 未开始的任务（realStarted = 0000-00-00…）：补 realStarted = 当前时间，不发总消耗 consumed
+        let t104 = done("task", "104", 1.0);
+        run(flush(&db, &remotes, t104)).unwrap();
+        let fin = srv.reqs().into_iter().find(|q| q.path == "/api.php/v1/tasks/104/finish").unwrap();
+        assert_eq!(fin.body["realStarted"], fin.body["finishedDate"]);
+        assert_eq!(fin.body["realStarted"].as_str().unwrap().len(), 19, "YYYY-MM-DD HH:MM:SS");
+        assert_eq!((fin.body["currentConsumed"].clone(), fin.body["left"].clone()), (json!(1.0), json!(0)));
+        assert!(fin.body.get("consumed").is_none());
+        // 已开始的任务：带回已有的 realStarted（禅道返回 UTC ISO，换算为本地 YYYY-MM-DD HH:MM:SS），不覆盖
+        let t101 = done("task", "101", 2.0);
+        run(flush(&db, &remotes, t101)).unwrap();
+        let fin = srv.reqs().into_iter().find(|q| q.path == "/api.php/v1/tasks/101/finish").unwrap();
+        let local: String =
+            db.lock().unwrap().query_row("SELECT strftime('%Y-%m-%d %H:%M:%S', '2026-12-10 01:00:00', 'localtime')", [], |r| r.get(0)).unwrap();
+        assert_eq!(fin.body["realStarted"], json!(local));
+    }
+
+    /// 复现 #5306：realStarted 为当天的 UTC ISO（含 T/Z），原样带回时禅道按字符串比较报「实际完成不能小于实际开始」
+    #[test]
+    fn zentao_finish_normalizes_iso_real_started_same_day() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        // 本地当天 00:00:00Z：未换算时 "YYYY-MM-DD hh:mm:ss" < "YYYY-MM-DDT00:00:00Z" 恒成立
+        let today: String = db.lock().unwrap().query_row("SELECT date('now', 'localtime')", [], |r| r.get(0)).unwrap();
+        state.lock().unwrap()["tasks"]["11"][0]["realStarted"] = json!(format!("{today}T00:00:00Z"));
+        let t101 = by_ext(&db, "task", "101").id;
+        {
+            let c = db.lock().unwrap();
+            db::set_memo_status(&c, t101, "done").unwrap();
+            set_consumed(&c, t101, 1.0).unwrap();
+        }
+        run(flush(&db, &remotes, t101)).unwrap();
+        let fin = srv.reqs().into_iter().find(|q| q.path == "/api.php/v1/tasks/101/finish").unwrap();
+        let (st, fd) = (fin.body["realStarted"].as_str().unwrap(), fin.body["finishedDate"].as_str().unwrap());
+        assert!(st.len() == 19 && !st.contains('T') && st <= fd, "{st} / {fd}");
+        assert_eq!(by_ext(&db, "task", "101").sync_error, "");
+    }
+
+    /// 复现 #5306：禅道中已完成（本地重新打开后再完成）→ 不再 finish / resolve，视为回写成功并清掉 ⚠
+    #[test]
+    fn zentao_writeback_skipped_when_already_done_remotely() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            let t = &mut s["tasks"]["11"][0];
+            t["status"] = json!("done");
+            t["realStarted"] = json!("2026-12-15T10:08:12Z");
+            t["finishedDate"] = json!("2026-12-15T10:08:12Z");
+            s["bugs"][0]["status"] = json!({"code": "resolved", "name": "已解决"});
+            s["bugs"][5]["status"] = json!("closed");
+        }
+        let ids: Vec<i64> = [("task", "101"), ("bug", "201"), ("bug", "206")].iter().map(|(t, i)| by_ext(&db, t, i).id).collect();
+        for id in &ids {
+            let c = db.lock().unwrap();
+            db::set_memo_status(&c, *id, "done").unwrap();
+            c.execute("UPDATE memo SET sync_error = '回写失败：禅道拒绝（400，实际完成不能小于实际开始）' WHERE id = ?1", [id]).unwrap();
+        }
+        for id in &ids {
+            run(flush(&db, &remotes, *id)).unwrap();
+            let m = db::get_memo(&db.lock().unwrap(), *id).unwrap();
+            assert_eq!((m.status.as_str(), m.pending_writeback, m.sync_error.as_str()), ("done", None, ""), "⚠ 已清除");
+        }
+        assert_eq!(srv.count("POST", "/api.php/v1/tasks/101/finish"), 0);
+        assert_eq!(srv.count("POST", "/api.php/v1/bugs/201/resolve"), 0);
+        assert_eq!(srv.count("POST", "/api.php/v1/bugs/206/resolve"), 0);
     }
 
     #[test]
