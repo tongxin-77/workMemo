@@ -29,6 +29,8 @@ tauri-plugin-opener = "2"
 # 检查更新：读 GitHub Releases 的 latest.json，校验签名后安装（与 Tether 相同）
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy"] }
 tauri-plugin-process = "2"
+# §15 新开 Claude 会话时选择项目目录
+tauri-plugin-dialog = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

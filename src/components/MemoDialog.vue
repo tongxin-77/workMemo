@@ -19,9 +19,12 @@ import {
   type Memo,
   type MemoInput,
 } from "../api";
-import { afterDone, askHours, openExternal } from "../utils/hours";
+import { afterDone, askHours, openExternal, type Finish } from "../utils/hours";
 import { srcBadge } from "../utils/sync";
 import SyncWarn from "./SyncWarn.vue";
+import ClaudeLink from "./ClaudeLink.vue";
+import WorkDirField from "./WorkDirField.vue";
+import { claude } from "../utils/claudeState";
 
 /** aiFrom：从“已识别 · 点此修改”打开时为快速录入的原句，用于提示并高亮 AI 填过的字段 */
 const props = defineProps<{ modelValue: boolean; memo: Memo | null; aiFrom?: string | null }>();
@@ -163,16 +166,16 @@ async function save() {
   }
   if (synced.value) data.local_note = localNote.value;
   // 第 5 步：同步的禅道任务在这里改为已完成，先问本次消耗工时；取消则不保存
-  let hours: number | undefined;
+  let fin: Finish | undefined;
   const finishing = !!props.memo && props.memo.status !== "done" && data.status === "done";
   if (finishing && isZentaoTask(props.memo!)) {
-    const h = await askHours(props.memo!);
-    if (h == null) return;
-    hours = h;
+    const f = await askHours(props.memo!);
+    if (f == null) return;
+    fin = f;
   }
   saving.value = true;
   try {
-    const m = props.memo ? await updateMemo(props.memo.id, data, hours) : await createMemo(data);
+    const m = props.memo ? await updateMemo(props.memo.id, data, fin?.hours, fin?.comment) : await createMemo(data);
     if (!(finishing && synced.value)) ElMessage.success(props.memo ? "已保存" : "已新建");
     close();
     emit("saved", m.id);
@@ -316,6 +319,15 @@ const meta = computed(() => {
               <datalist id="tagOptions"><option v-for="t in tagOptions" :key="t" :value="t" /></datalist>
             </div>
 
+            <!-- §15：工作目录与 Claude 会话相互独立（都即时生效，不经过“保存”）；新建时保存后才能设置 -->
+            <template v-if="memo">
+              <label>工作目录</label>
+              <WorkDirField class="full" :memo="memo" />
+              <label>Claude</label>
+              <ClaudeLink v-if="claude.status?.claude_path" class="full" :memo="memo" />
+              <p v-else class="full cl-hint">{{ claude.status ? "未检测到 Claude Code（%USERPROFILE%\\.local\\bin\\claude.exe 或 PATH），安装后可关联会话" : "正在检测 Claude Code…" }}</p>
+            </template>
+
             <div class="content-label">
               <label for="fBody">内容</label>
               <button
@@ -424,6 +436,7 @@ footer .left { margin-right: auto; font-size: 12px; color: var(--ink-3); }
 .field[readonly]:hover { border-color: rgba(var(--c-ink), 0.14); }
 .field[readonly]:focus { border-color: rgba(var(--c-ink), 0.2); box-shadow: none; }
 textarea.note { height: 64px; }
+.cl-hint { font-size: 12.5px; color: var(--ink-3); }
 .dlg.wide { width: 760px; }
 .cmp { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .cmp h4 { font-size: 12.5px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; }

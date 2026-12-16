@@ -28,13 +28,13 @@ pub fn create_memo(db: State<'_, Db>, memo: MemoInput) -> Result<Memo, String> {
 }
 
 /// 第 5 步：本地改为已完成的同步条目随即回写（13.4）；禅道任务带本次消耗工时。
-/// 回写失败不回滚本地状态，结果体现在返回条目的 sync_error 上
-async fn after_change(db: &Db, id: i64, consumed_hours: Option<f64>) -> Result<Memo, String> {
+/// 回写失败不回滚本地状态，结果体现在返回条目的 sync_error 上。§15：finish_comment 非空时作为禅道 finish 的备注
+async fn after_change(db: &Db, id: i64, consumed_hours: Option<f64>, finish_comment: Option<String>) -> Result<Memo, String> {
     let (queued, remotes) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let m = db::get_memo(&conn, id)?;
         if let Some(h) = consumed_hours.filter(|_| m.pending_writeback.is_some()) {
-            sync::set_consumed(&conn, id, h)?;
+            sync::set_finish(&conn, id, h, finish_comment.as_deref())?;
         }
         (m.pending_writeback.is_some() && m.status == "done", Remotes::load(&conn)?.0)
     };
@@ -45,16 +45,28 @@ async fn after_change(db: &Db, id: i64, consumed_hours: Option<f64>) -> Result<M
 }
 
 #[tauri::command]
-pub async fn update_memo(db: State<'_, Db>, id: i64, memo: MemoInput, consumed_hours: Option<f64>) -> Result<Memo, String> {
+pub async fn update_memo(
+    db: State<'_, Db>,
+    id: i64,
+    memo: MemoInput,
+    consumed_hours: Option<f64>,
+    finish_comment: Option<String>,
+) -> Result<Memo, String> {
     db::update_memo(&*lock(&db)?, id, &memo)?;
-    after_change(&db, id, consumed_hours).await
+    after_change(&db, id, consumed_hours, finish_comment).await
 }
 
 /// 同一条目已完成但回写失败时再次以 done 调用 = 用新工时重试回写
 #[tauri::command]
-pub async fn set_memo_status(db: State<'_, Db>, id: i64, status: String, consumed_hours: Option<f64>) -> Result<Memo, String> {
+pub async fn set_memo_status(
+    db: State<'_, Db>,
+    id: i64,
+    status: String,
+    consumed_hours: Option<f64>,
+    finish_comment: Option<String>,
+) -> Result<Memo, String> {
     db::set_memo_status(&*lock(&db)?, id, &status)?;
-    after_change(&db, id, consumed_hours).await
+    after_change(&db, id, consumed_hours, finish_comment).await
 }
 
 #[tauri::command]

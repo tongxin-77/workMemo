@@ -54,6 +54,9 @@ export interface Memo extends MemoInput {
   local_note: string;
   /** 项目取自远端（弹窗中只读） */
   project_remote: boolean;
+  /** §15：关联的 Claude Code 会话 id 与任务目录 */
+  claude_session_id: string | null;
+  work_dir: string | null;
 }
 
 export type MemoSource = "local" | "feishu" | "zentao";
@@ -86,11 +89,11 @@ export const listMemos = (query: ListQuery) =>
   invoke<{ list: Memo[]; total: number }>("list_memos", { query });
 export const getMemo = (id: number) => invoke<Memo>("get_memo", { id });
 export const createMemo = (memo: MemoInput) => invoke<Memo>("create_memo", { memo });
-/** consumedHours：同步的禅道任务改为已完成时的本次消耗工时（13.4） */
-export const updateMemo = (id: number, memo: MemoInput, consumedHours?: number) =>
-  invoke<Memo>("update_memo", { id, memo, consumedHours });
-export const setMemoStatus = (id: number, status: MemoStatus, consumedHours?: number) =>
-  invoke<Memo>("set_memo_status", { id, status, consumedHours });
+/** consumedHours：同步的禅道任务改为已完成时的本次消耗工时（13.4）；finishComment：完成说明（§15，非空时作为禅道备注） */
+export const updateMemo = (id: number, memo: MemoInput, consumedHours?: number, finishComment?: string) =>
+  invoke<Memo>("update_memo", { id, memo, consumedHours, finishComment });
+export const setMemoStatus = (id: number, status: MemoStatus, consumedHours?: number, finishComment?: string) =>
+  invoke<Memo>("set_memo_status", { id, status, consumedHours, finishComment });
 export const deleteMemo = (id: number) => invoke<void>("delete_memo", { id });
 export const listTags = () => invoke<string[]>("list_tags");
 
@@ -316,6 +319,53 @@ export const aiParseQuery = (question: string) => invoke<QueryFilter>("ai_parse_
 export const aiRefineRequirement = (content: string) => invoke<Refined>("ai_refine_requirement", { content });
 export const aiSummarize = (from: string, to: string, kind: SummaryKind) =>
   invoke<string>("ai_summarize", { from, to, kind });
+
+// ---- §15 Claude 会话联动与 AI 预填工时 ----
+
+export interface ClaudeSession {
+  id: string;
+  title: string;
+  cwd: string;
+  /** 最后活动时间（Unix 毫秒） */
+  last_active: number;
+}
+export interface ClaudeStatus {
+  claude_path: string | null;
+  claude_version: string | null;
+  tether_path: string | null;
+  tether_version: string | null;
+  /** Tether ≥ 0.9.0 */
+  tether_supported: boolean;
+  /** tether / wt / pwsh / powershell / console；未装 Claude 为 null */
+  opener: string | null;
+}
+/** 完成弹窗的预填；source：ai / rule / zentao / none */
+export interface FinishPrefill {
+  hours: number;
+  basis: string;
+  comment: string;
+  source: "ai" | "rule" | "zentao" | "none";
+  commits: number;
+  ai_error: string | null;
+}
+/** 关联的会话文件已不存在 */
+export const SESSION_GONE = "会话已不存在（可能已被清理）";
+export const claudeStatus = () => invoke<ClaudeStatus>("claude_status");
+/** dir 为空 = 全部 */
+export const claudeListSessions = (dir?: string | null) => invoke<ClaudeSession[]>("claude_list_sessions", { dir: dir || null });
+/** cwd：该会话的目录，只在任务还没有工作目录时填上；取消关联（sessionId = null）不清目录 */
+export const claudeLinkSession = (id: number, sessionId: string | null, cwd: string | null) =>
+  invoke<Memo>("claude_link_session", { id, sessionId, cwd });
+/** 单独设置 / 清除（null）工作目录；目录须存在；不改 updated_at */
+export const setWorkDir = (id: number, dir: string | null) => invoke<Memo>("set_work_dir", { id, dir });
+/** 其他条目用过的工作目录，最近的在前 */
+export const listWorkDirs = () => invoke<string[]>("list_work_dirs");
+export const workDirInfo = (dir: string) => invoke<{ exists: boolean; git: boolean }>("work_dir_info", { dir });
+/** 在资源管理器中打开任务的工作目录 */
+export const openWorkDir = (id: number) => invoke<void>("open_work_dir", { id });
+export const claudeOpenSession = (id: number) => invoke<void>("claude_open_session", { id });
+export const claudeNewSession = (id: number, dir: string, prompt: string) => invoke<Memo>("claude_new_session", { id, dir, prompt });
+export const aiPrefillFinish = (id: number) => invoke<FinishPrefill>("ai_prefill_finish", { id });
 
 // ---- Agent 对话（3.6，设计文档 5.3 / 第 9 节） ----
 

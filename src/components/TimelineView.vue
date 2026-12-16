@@ -6,6 +6,7 @@ import { addDays, byDue, dueBadge, groupOf, md, tagList, weekday, weekEnd, whoTe
 import { srcBadge } from "../utils/sync";
 import { openExternal } from "../utils/hours";
 import SyncWarn from "./SyncWarn.vue";
+import ClaudeChip from "./ClaudeChip.vue";
 
 /** pending：AI 补全中的条目 id，暂列于顶部“刚刚添加”分组；allDone：已完成组不限近 7 天（左侧导航“已完成”） */
 const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[]; allDone?: boolean }>();
@@ -96,6 +97,7 @@ function toggle(m: Memo) {
             <span v-if="whoText(m)" class="chip who">{{ whoText(m) }}</span>
             <span v-for="t in tagList(m)" :key="t" class="chip tag">#{{ t }}</span>
             <AiQuestions :memo="m" @answered="emit('answered', $event)" />
+            <ClaudeChip :memo="m" />
           </span>
         </div>
         <span class="due" :class="dueBadge(m).cls" :title="dueBadge(m).tip">{{ dueBadge(m).text }}</span>

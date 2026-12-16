@@ -237,4 +237,21 @@ textarea.field { height: 92px; padding: 8px 10px; resize: none; line-height: 1.6
 .el-message--success .el-message__content { color: var(--accent); font-weight: 600; }
 .el-message-box { border-radius: var(--r-lg); }
 
+/* §15 行 / 卡片上的 Claude 快捷入口：已关联常显，未关联悬停时出现 */
+.cc { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; line-height: 20px; padding: 0 8px 0 6px; border-radius: var(--r-pill); color: var(--accent);
+  background: var(--accent-soft); white-space: nowrap; flex: none; transition: opacity 0.15s, box-shadow 0.15s; }
+.cc svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.cc:hover { box-shadow: inset 0 0 0 1px var(--accent); }
+.cc.off { opacity: 0; background: none; color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--line-2, rgba(var(--c-ink), 0.15)); }
+.row:hover .cc.off, .row:focus-within .cc.off, .card:hover .cc.off, .card:focus-within .cc.off, .cc.off:focus-visible { opacity: 1; }
+.cc.off:hover { color: var(--accent); }
+/* 只关联了工作目录：中性色 📁 小标（常显），点开小菜单 */
+.cc.dir { color: var(--ink-2); background: rgba(var(--c-ink), 0.06); }
+.cc.dir span { max-width: 9em; overflow: hidden; text-overflow: ellipsis; }
+.cc.dir:hover, .cc.dir[aria-expanded="true"] { color: var(--ink); box-shadow: inset 0 0 0 1px rgba(var(--c-ink), 0.25); }
+.cc-menu { position: fixed; z-index: 1030; width: 220px; padding: 4px; border-radius: var(--r-md); background: rgb(var(--c-hi)); border: 1px solid rgba(var(--c-edge), 0.9);
+  box-shadow: 0 18px 40px -12px rgba(var(--c-shadow), 0.35); }
+.cc-path { padding: 5px 10px 6px; margin-bottom: 2px; border-bottom: 1px solid var(--line); font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cc-menu button { display: block; width: 100%; height: 30px; padding: 0 10px; border-radius: var(--r-sm); text-align: left; font-size: 13px; color: var(--ink); }
+.cc-menu button:hover, .cc-menu button:focus-visible { background: rgba(var(--c-ink), 0.06); outline: none; }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

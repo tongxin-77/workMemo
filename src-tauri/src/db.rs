@@ -79,15 +79,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_memo_external ON memo(source, external_type
 PRAGMA user_version = 2;
 ";
 
+/// §15 迁移：user_version 2 → 3（Claude 会话联动）：关联的 Claude Code 会话 id 与任务目录（均可空）
+const MIGRATION_3: &str = "
+ALTER TABLE memo ADD COLUMN claude_session_id TEXT;
+ALTER TABLE memo ADD COLUMN work_dir          TEXT;
+PRAGMA user_version = 3;
+";
+
 /// 按版本号依次执行的迁移；下标 i 的脚本把 user_version 从 i 升到 i + 1
-const MIGRATIONS: [&str; 2] = [MIGRATION_1, MIGRATION_2];
+const MIGRATIONS: [&str; 3] = [MIGRATION_1, MIGRATION_2, MIGRATION_3];
 
 /// memo 别名 m，LEFT JOIN 项目 p、人员 pe（名称只读）
 const COLUMNS: &str = "m.id, m.title, m.content, m.type, m.status, m.priority, m.source_channel, \
                        m.due_date, m.tags, m.created_at, m.updated_at, m.completed_at, \
                        m.project_id, p.name, p.active, m.person_id, pe.name, m.ai_questions, \
                        m.source, m.external_type, m.external_id, m.external_url, m.synced_at, \
-                       m.sync_error, m.pending_writeback, m.local_note, m.project_remote";
+                       m.sync_error, m.pending_writeback, m.local_note, m.project_remote, \
+                       m.claude_session_id, m.work_dir";
 const FROM: &str = "memo m LEFT JOIN project p ON p.id = m.project_id LEFT JOIN person pe ON pe.id = m.person_id";
 
 /// A5 追问（设计文档 5.2 A1）：挂在条目上，用户点选回答或忽略
@@ -141,6 +149,9 @@ pub struct Memo {
     pub local_note: String,
     /// 项目取自远端（弹窗中只读）
     pub project_remote: bool,
+    /// §15：关联的 Claude Code 会话 id 与任务目录（该会话的 cwd 或新开会话时所选目录）
+    pub claude_session_id: Option<String>,
+    pub work_dir: Option<String>,
 }
 
 impl Memo {
@@ -304,6 +315,8 @@ fn row_to_memo(row: &Row) -> rusqlite::Result<Memo> {
         pending_writeback: row.get(24)?,
         local_note: row.get(25)?,
         project_remote: row.get::<_, i64>(26)? != 0,
+        claude_session_id: row.get(27)?,
+        work_dir: row.get(28)?,
     })
 }
 
@@ -603,6 +616,45 @@ pub fn set_memo_status(conn: &Connection, id: i64, status: &str) -> Result<Memo,
         return Err(format!("条目 {id} 不存在"));
     }
     get_memo(conn, id)
+}
+
+fn clean_opt(v: Option<&str>) -> Option<String> {
+    v.map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// §15：关联 / 取消关联 Claude 会话（本地元数据，不改 updated_at，不影响同步与确认卡的改动检测）。
+/// 任务还没有工作目录时才用会话的 cwd 填上；已有目录则保留；取消关联不清目录。空字符串按 NULL 处理
+pub fn set_claude_link(conn: &Connection, id: i64, session_id: Option<&str>, cwd: Option<&str>) -> Result<Memo, String> {
+    let n = conn
+        .execute(
+            "UPDATE memo SET claude_session_id = ?1, work_dir = COALESCE(work_dir, ?2) WHERE id = ?3",
+            params![clean_opt(session_id), clean_opt(cwd), id],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("条目 {id} 不存在"));
+    }
+    get_memo(conn, id)
+}
+
+/// §15：单独设置 / 清除任务的工作目录（与会话无关；不改 updated_at）。目录是否存在由调用方校验
+pub fn set_work_dir(conn: &Connection, id: i64, dir: Option<&str>) -> Result<Memo, String> {
+    let n = conn
+        .execute("UPDATE memo SET work_dir = ?1 WHERE id = ?2", params![clean_opt(dir), id])
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("条目 {id} 不存在"));
+    }
+    get_memo(conn, id)
+}
+
+/// §15：其他条目用过的工作目录，最近修改的在前（大小写 / 分隔符不同的重复由前端去重）
+pub fn list_work_dirs(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut st = conn
+        .prepare("SELECT work_dir FROM memo WHERE work_dir IS NOT NULL AND work_dir <> '' GROUP BY work_dir ORDER BY MAX(updated_at) DESC LIMIT 50")
+        .map_err(|e| e.to_string())?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
 pub fn delete_memo(conn: &Connection, id: i64) -> Result<(), String> {
@@ -1609,7 +1661,7 @@ mod tests {
         }
         assert_eq!(user_version(&c).unwrap(), 0);
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 2); // 0 → 1 → 2 依次迁到最新
+        assert_eq!(user_version(&c).unwrap(), 3); // 0 → 1 → 2 → 3 依次迁到最新
         assert!(!cols(&c).contains(&"source_person".to_string()), "旧列已删除");
         assert!(cols(&c).contains(&"ai_questions".to_string()));
         let people: Vec<String> = list_dict(&c, "person", true).unwrap().into_iter().map(|p| p.name).collect();
@@ -1626,7 +1678,7 @@ mod tests {
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 2); // 0 → 1 → 2 依次迁到最新
+        assert_eq!(user_version(&c).unwrap(), 3); // 0 → 1 → 2 → 3 依次迁到最新
         assert_eq!(list_dict(&c, "person", true).unwrap().len(), 2);
         assert_eq!(list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total, 5);
         let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
@@ -1657,7 +1709,7 @@ mod tests {
         };
 
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 2);
+        assert_eq!(user_version(&c).unwrap(), 3);
         for col in ["source", "external_type", "external_id", "external_url", "synced_at", "sync_error", "pending_writeback", "local_note", "project_remote"] {
             assert!(cols(&c).contains(&col.to_string()), "{col}");
         }
@@ -1683,7 +1735,7 @@ mod tests {
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 2);
+        assert_eq!(user_version(&c).unwrap(), 3);
         assert_eq!(list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total, 3);
     }
 
@@ -1697,6 +1749,159 @@ mod tests {
         assert!(init(&c).is_err());
         assert_eq!(user_version(&c).unwrap(), 1);
         assert!(!cols(&c).contains(&"source".to_string()), "前面已执行的 ALTER 也回滚了");
+    }
+
+    // ---- §15：迁移 2 → 3（Claude 会话联动） ----
+
+    /// 全表逐行逐列的快照（不打印内容，只用于比较）
+    fn snapshot(c: &Connection, table: &str, ncols: Option<usize>) -> Vec<String> {
+        let mut st = c.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+        let n = ncols.unwrap_or(st.column_count());
+        st.query_map([], |r| Ok((0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|")))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn v2_db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(&format!("BEGIN;\n{MIGRATION_1}\nCOMMIT;\nBEGIN;\n{MIGRATION_2}\nCOMMIT;")).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 2);
+        c
+    }
+
+    #[test]
+    fn migration_v2_to_v3_keeps_data_and_is_idempotent() {
+        let c = v2_db();
+        let pa = ensure_dict_item(&c, "project", "项目A").unwrap();
+        c.execute(
+            "INSERT INTO memo (title, content, type, status, project_id, source, external_type, external_id, pending_writeback, sync_error, local_note)
+             VALUES ('禅道任务', 'x', 'task', 'done', ?1, 'zentao', 'task', '42', '{\"consumed\":1}', '回写失败：x', '备注')",
+            params![pa],
+        )
+        .unwrap();
+        c.execute("INSERT INTO memo (title, type) VALUES ('本地', 'task')", []).unwrap();
+        c.execute("INSERT INTO setting (key, value) VALUES ('ai_model', 'm')", []).unwrap();
+        let ncols = cols(&c).len();
+        let before = snapshot(&c, "memo", None);
+        let settings = snapshot(&c, "setting", None);
+
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 3);
+        assert_eq!(cols(&c).len(), ncols + 2);
+        assert!(cols(&c).ends_with(&["claude_session_id".to_string(), "work_dir".to_string()]));
+        assert_eq!(snapshot(&c, "memo", Some(ncols)), before, "原有列逐字段不变");
+        assert_eq!(snapshot(&c, "setting", None), settings);
+        let all = list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().list;
+        assert!(all.iter().all(|m| m.claude_session_id.is_none() && m.work_dir.is_none()));
+
+        // 再次启动：no-op
+        init(&c).unwrap();
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 3);
+        assert_eq!(cols(&c).len(), ncols + 2);
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn migration_v3_is_one_transaction() {
+        let c = v2_db();
+        c.execute_batch("ALTER TABLE memo ADD COLUMN work_dir TEXT").unwrap(); // 模拟第二句失败
+        assert!(init(&c).is_err());
+        assert_eq!(user_version(&c).unwrap(), 2);
+        assert!(!cols(&c).contains(&"claude_session_id".to_string()), "第一句 ALTER 也回滚了");
+    }
+
+    /// 用真实备份的副本验证迁移（不打印任何内容）：WORKMEMO_MIGRATE_COPY=<副本路径> cargo test real_backup_copy -- --nocapture。
+    /// 未设置环境变量时跳过
+    #[test]
+    fn migration_real_backup_copy() {
+        let Ok(path) = std::env::var("WORKMEMO_MIGRATE_COPY") else { return };
+        let c = Connection::open(&path).unwrap();
+        let v0 = user_version(&c).unwrap();
+        let tables = ["memo", "project", "person", "setting"];
+        let ncols = cols(&c).len();
+        let before: Vec<Vec<String>> = tables.iter().map(|t| snapshot(&c, t, if *t == "memo" { Some(ncols) } else { None })).collect();
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 3);
+        for (t, b) in tables.iter().zip(&before) {
+            assert_eq!(&snapshot(&c, t, if *t == "memo" { Some(ncols) } else { None }), b, "{t} 不变");
+        }
+        let n = list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total;
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 3);
+        let fk: Vec<String> = { let mut st = c.prepare("PRAGMA foreign_key_check").unwrap(); st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect() };
+        assert!(fk.is_empty());
+        let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        println!("real backup copy: user_version {v0} -> 3, memo rows {n}, memo cols {ncols} -> {}, integrity {ok}", cols(&c).len());
+    }
+
+    #[test]
+    fn claude_link_set_and_clear_without_touching_updated_at() {
+        let c = conn();
+        let m = create_memo(&c, &input("任务", "doing")).unwrap();
+        c.execute("UPDATE memo SET updated_at = '2026-01-01T00:00:00' WHERE id = ?1", [m.id]).unwrap();
+        let l = set_claude_link(&c, m.id, Some("abc-123"), Some(r"C:\代码\my app")).unwrap();
+        assert_eq!((l.claude_session_id.as_deref(), l.work_dir.as_deref()), (Some("abc-123"), Some(r"C:\代码\my app")));
+        assert_eq!(l.updated_at, "2026-01-01T00:00:00");
+        // 整体更新不动关联
+        let u = update_memo(&c, m.id, &input("任务2", "doing")).unwrap();
+        assert_eq!(u.claude_session_id.as_deref(), Some("abc-123"));
+        let l = set_claude_link(&c, m.id, Some(" "), Some(r"C:\代码\my app")).unwrap();
+        assert_eq!((l.claude_session_id, l.work_dir.as_deref()), (None, Some(r"C:\代码\my app")));
+        assert!(set_claude_link(&c, 999, None, None).is_err());
+    }
+
+    #[test]
+    fn work_dir_set_clear_without_touching_updated_at() {
+        let c = conn();
+        let m = create_memo(&c, &input("任务", "doing")).unwrap();
+        c.execute("UPDATE memo SET updated_at = '2026-01-01T00:00:00' WHERE id = ?1", [m.id]).unwrap();
+        let l = set_work_dir(&c, m.id, Some(r"  C:\代码\my app ")).unwrap();
+        assert_eq!((l.work_dir.as_deref(), l.claude_session_id.as_deref()), (Some(r"C:\代码\my app"), None));
+        assert_eq!(l.updated_at, "2026-01-01T00:00:00");
+        // 单独改目录不动会话
+        set_claude_link(&c, m.id, Some("abc-1"), None).unwrap();
+        let l = set_work_dir(&c, m.id, Some(r"D:\other")).unwrap();
+        assert_eq!((l.work_dir.as_deref(), l.claude_session_id.as_deref()), (Some(r"D:\other"), Some("abc-1")));
+        // 清除（None 与空白都算）
+        assert_eq!(set_work_dir(&c, m.id, None).unwrap().work_dir, None);
+        set_work_dir(&c, m.id, Some(r"D:\x")).unwrap();
+        let l = set_work_dir(&c, m.id, Some("  ")).unwrap();
+        assert_eq!((l.work_dir, l.updated_at.as_str()), (None, "2026-01-01T00:00:00"));
+        assert!(set_work_dir(&c, 999, Some(r"D:\x")).is_err());
+        // 用过的目录：去 NULL、去重，最近修改的在前
+        let m2 = create_memo(&c, &input("任务2", "todo")).unwrap();
+        c.execute("UPDATE memo SET updated_at = '2026-06-01T00:00:00' WHERE id = ?1", [m2.id]).unwrap();
+        set_work_dir(&c, m.id, Some(r"D:\old")).unwrap();
+        set_work_dir(&c, m2.id, Some(r"D:\new")).unwrap();
+        let m3 = create_memo(&c, &input("任务3", "todo")).unwrap();
+        set_work_dir(&c, m3.id, Some(r"D:\new")).unwrap();
+        create_memo(&c, &input("无目录", "todo")).unwrap();
+        assert_eq!(list_work_dirs(&c).unwrap(), [r"D:\new", r"D:\old"]);
+    }
+
+    #[test]
+    fn link_session_rules_for_work_dir() {
+        let c = conn();
+        let m = create_memo(&c, &input("任务", "doing")).unwrap();
+        c.execute("UPDATE memo SET updated_at = '2026-01-01T00:00:00' WHERE id = ?1", [m.id]).unwrap();
+        // 没有目录 → 用会话 cwd
+        let l = set_claude_link(&c, m.id, Some("s1"), Some(r"C:\a")).unwrap();
+        assert_eq!((l.claude_session_id.as_deref(), l.work_dir.as_deref()), (Some("s1"), Some(r"C:\a")));
+        // 已有不同目录 → 保留
+        let l = set_claude_link(&c, m.id, Some("s2"), Some(r"C:\b")).unwrap();
+        assert_eq!((l.claude_session_id.as_deref(), l.work_dir.as_deref()), (Some("s2"), Some(r"C:\a")));
+        // 取消关联 → 目录不动
+        let l = set_claude_link(&c, m.id, None, None).unwrap();
+        assert_eq!((l.claude_session_id, l.work_dir.as_deref()), (None, Some(r"C:\a")));
+        // 先单独设目录，再关联别处的会话 → 目录不变
+        let m2 = create_memo(&c, &input("任务2", "doing")).unwrap();
+        set_work_dir(&c, m2.id, Some(r"D:\repo")).unwrap();
+        let l = set_claude_link(&c, m2.id, Some("s3"), Some(r"D:\elsewhere")).unwrap();
+        assert_eq!(l.work_dir.as_deref(), Some(r"D:\repo"));
+        assert_eq!(get_memo(&c, m.id).unwrap().updated_at, "2026-01-01T00:00:00");
     }
 
     #[test]

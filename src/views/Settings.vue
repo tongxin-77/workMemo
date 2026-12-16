@@ -20,6 +20,8 @@ import DictSection from "../components/DictSection.vue";
 import { THEME_LABEL, type ThemeMode } from "../utils/theme";
 import { theme } from "../theme";
 import { checkNow, upd } from "../updater";
+import { claude, loadClaude } from "../utils/claudeState";
+import { OPENER_LABEL, statusLines } from "../utils/claude";
 
 const props = defineProps<{ modelValue: boolean }>();
 const emit = defineEmits<{ "update:modelValue": [boolean]; "dict-changed": [] }>();
@@ -396,6 +398,26 @@ const MAP: [keyof FeishuTable, string, string][] = [
             <p class="tip">⚠ 飞书 App Secret、禅道密码同样明文保存在本机数据库中。</p>
           </section>
 
+          <!-- §15 Claude 会话联动：只读检测状态 -->
+          <section class="sec">
+            <div class="sec-h">
+              <h3>Claude 会话</h3>
+              <span class="help">任务里关联、打开 Claude Code 会话</span>
+              <button class="btn sm on-right" @click="claude.status = null; loadClaude()">重新检测</button>
+            </div>
+            <dl class="det">
+              <dt>Claude Code</dt>
+              <dd :class="claude.status ? (claude.status.claude_path ? 'ok' : 'bad') : 'ing'" :title="claude.status?.claude_path ?? ''">{{ statusLines(claude.status).claude }}</dd>
+              <dt>Tether</dt>
+              <dd :class="{ ok: claude.status?.tether_supported, ing: !claude.status }" :title="claude.status?.tether_path ?? ''">{{ statusLines(claude.status).tether }}</dd>
+              <template v-if="claude.status?.opener">
+                <dt>打开方式</dt>
+                <dd>{{ OPENER_LABEL[claude.status.opener] }}</dd>
+              </template>
+            </dl>
+            <p v-if="claude.status && !claude.status.claude_path" class="help">安装 Claude Code 后点“重新检测”；未安装时任务里不显示 Claude 入口。</p>
+          </section>
+
           <!-- 关于与更新：即时生效，不经过“保存” -->
           <section class="sec">
             <div class="sec-h"><h3>关于</h3><span class="help">workMemo 备忘录</span></div>
@@ -493,5 +515,12 @@ footer .left { margin-right: auto; }
 .ab-v .st.new { color: var(--accent); }
 .ab-v .st.bad { color: var(--red); }
 .ab-auto { margin: 8px 0 0 -6px; }
+/* §15 Claude 检测状态 */
+.det { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; font-size: 13px; }
+.det dt { color: var(--ink-2); }
+.det dd { min-width: 0; overflow-wrap: anywhere; }
+.det dd.ok { color: var(--green); }
+.det dd.bad { color: var(--red); }
+.det dd.ing { color: var(--ink-3); }
 .ztp-warn { padding: 6px 10px; border-radius: var(--r-sm); background: var(--amber-bg); color: var(--amber); font-size: 12.5px; }
 </style>

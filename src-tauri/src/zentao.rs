@@ -19,6 +19,9 @@ const LIMIT: usize = 100;
 /// 单个列表最多翻的页数（防服务端忽略 page 参数时死循环）
 const MAX_PAGES: usize = 200;
 
+/// finish 的默认备注
+pub const DEFAULT_COMMENT: &str = "由 workMemo 标记完成";
+
 #[derive(Debug, Clone)]
 pub struct ZentaoCfg {
     /// 服务器地址，如 http://zentao.example.com（不含 /api.php）
@@ -85,7 +88,7 @@ fn date_of(v: &Value) -> Option<String> {
 /// 禅道日期时间 → 本地 `YYYY-MM-DD HH:MM:SS`（与 finishedDate 同格式同时区）：
 /// UTC ISO（`2026-12-15T10:08:12Z`，可带小数秒）按 offset（本地相对 UTC 的秒数）换算；已是 `YYYY-MM-DD HH:MM:SS` 的原样返回；
 /// 空 / `0000-00-00…` / 无法解析 → None
-fn local_datetime(s: &str, offset: i64) -> Option<String> {
+pub(crate) fn local_datetime(s: &str, offset: i64) -> Option<String> {
     let s = s.trim();
     let n = |a: usize, b: usize| s.get(a..b).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok());
     let (y, mo, d, h, mi, se) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
@@ -322,18 +325,7 @@ impl Client {
                     if !keep("task", &id, mine) {
                         continue;
                     }
-                    let status = code_of(&t["status"]);
-                    out.push(Remote {
-                        ext_type: "task".into(),
-                        title: t["name"].as_str().unwrap_or_default().trim().to_string(),
-                        content: html_to_text(t["desc"].as_str().unwrap_or_default()),
-                        due: date_of(&t["deadline"]),
-                        project: pname.clone(),
-                        url: self.view_url("task", &id),
-                        done: matches!(status.as_str(), "done" | "closed" | "cancel"),
-                        mine,
-                        ext_id: id,
-                    });
+                    out.push(self.task_remote(&t, id, pname.clone(), mine));
                 }
             }
             for b in self.list(&format!("/projects/{pid}/bugs"), "bugs").await? {
@@ -346,21 +338,56 @@ impl Client {
                 if !keep("bug", &id, mine) {
                     continue;
                 }
-                let status = code_of(&b["status"]);
-                out.push(Remote {
-                    ext_type: "bug".into(),
-                    title: b["title"].as_str().unwrap_or_default().trim().to_string(),
-                    content: html_to_text(b["steps"].as_str().unwrap_or_default()),
-                    due: date_of(&b["deadline"]),
-                    project: pname.clone(),
-                    url: self.view_url("bug", &id),
-                    done: matches!(status.as_str(), "resolved" | "closed"),
-                    mine,
-                    ext_id: id,
-                });
+                out.push(self.bug_remote(&b, id, pname.clone(), mine));
             }
         }
         Ok(out)
+    }
+
+    fn task_remote(&self, t: &Value, id: String, project: Option<String>, mine: bool) -> Remote {
+        Remote {
+            ext_type: "task".into(),
+            title: t["name"].as_str().unwrap_or_default().trim().to_string(),
+            content: html_to_text(t["desc"].as_str().unwrap_or_default()),
+            due: date_of(&t["deadline"]),
+            project,
+            url: self.view_url("task", &id),
+            done: matches!(code_of(&t["status"]).as_str(), "done" | "closed" | "cancel"),
+            mine,
+            ext_id: id,
+        }
+    }
+
+    fn bug_remote(&self, b: &Value, id: String, project: Option<String>, mine: bool) -> Remote {
+        Remote {
+            ext_type: "bug".into(),
+            title: b["title"].as_str().unwrap_or_default().trim().to_string(),
+            content: html_to_text(b["steps"].as_str().unwrap_or_default()),
+            due: date_of(&b["deadline"]),
+            project,
+            url: self.view_url("bug", &id),
+            done: matches!(code_of(&b["status"]).as_str(), "resolved" | "closed"),
+            mine,
+            ext_id: id,
+        }
+    }
+
+    /// 13.3：本地有、却不在拉取结果中的条目逐条单查（`GET /tasks/{id}`、`GET /bugs/{id}`）。
+    /// Ok(None) = 404 或已删除；其他失败为 Err（调用方本次不动该条目）。项目按所选项目的 id 取名，不在所选项目中为 None
+    pub async fn lookup(&self, ty: &str, id: &str) -> Result<Option<Remote>, String> {
+        let path = format!("/{ty}s/{id}");
+        let (status, v, raw) = self.send(reqwest::Method::GET, &path, None).await?;
+        if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && (v["deleted"] == json!(true) || code_of(&v["deleted"]) == "1")) {
+            return Ok(None);
+        }
+        if !status.is_success() || failed(&v) || !v.is_object() {
+            return Err(format!("禅道 GET {path} 返回 {status}：{}", err_text(&v, &raw)));
+        }
+        let pid = id_of(&v["project"]);
+        let project = self.cfg.projects.iter().find(|p| Some(p.id) == pid).map(|p| p.name.clone()).filter(|n| !n.trim().is_empty());
+        let mine = code_of(&v["assignedTo"]) == self.cfg.account.trim();
+        let id = id.to_string();
+        Ok(Some(if ty == "bug" { self.bug_remote(&v, id, project, mine) } else { self.task_remote(&v, id, project, mine) }))
     }
 
     /// 写操作：2xx 且非错误体为成功；收到响应但被拒 → Rejected，其他 → Other
@@ -382,15 +409,21 @@ impl Client {
     /// 禅道要求 realStarted 非空（未开始的任务否则 400「实际开始不能为空」）：带回已有的 realStarted，换算为本地时间
     /// （API 返回 UTC ISO，原样带回时禅道按字符串比较报「实际完成不能小于实际开始」），且不晚于 now；
     /// 未开始（空 / null / 0000-00-00…）或读取失败时取当前时间。offset 为本地相对 UTC 的秒数。不发 consumed（总消耗，会覆盖已记录工时）
-    pub async fn finish_task(&self, id: &str, hours: f64, now: &str, offset: i64) -> Result<(), WbError> {
+    /// comment 为空时用“由 workMemo 标记完成”（§15：完成说明非空时替换）
+    pub async fn finish_task(&self, id: &str, hours: f64, comment: &str, now: &str, offset: i64) -> Result<(), WbError> {
         let task = self.get(&format!("/tasks/{id}")).await.ok();
         if task.as_ref().is_some_and(|t| matches!(code_of(&t["status"]).as_str(), "done" | "closed" | "cancel")) {
             return Ok(());
         }
         let started = task.and_then(|t| local_datetime(t["realStarted"].as_str()?, offset));
         let started = started.filter(|s| s.as_str() <= now).unwrap_or_else(|| now.to_string());
-        let body = json!({"currentConsumed": hours, "left": 0, "realStarted": started, "finishedDate": now, "comment": "由 workMemo 标记完成"});
+        let body = json!({"currentConsumed": hours, "left": 0, "realStarted": started, "finishedDate": now, "comment": if comment.trim().is_empty() { DEFAULT_COMMENT } else { comment.trim() }});
         self.write(&format!("/tasks/{id}/finish"), body).await
+    }
+
+    /// §15：GET /tasks/{id}（AI 预填工时用：estimate / consumed / left / realStarted）
+    pub async fn task(&self, id: &str) -> Result<Value, String> {
+        self.get(&format!("/tasks/{id}")).await
     }
 
     /// POST /bugs/{id}/resolve {resolution: fixed, resolvedBuild: trunk, resolvedDate}；

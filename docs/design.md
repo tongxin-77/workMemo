@@ -80,6 +80,8 @@
 | 同步异常 | sync_error | TEXT | 否 | 空 = 正常；`来源已移除` 或回写失败原因，列表显示 ⚠ |
 | 待回写 | pending_writeback | TEXT | 否 | 回写失败待重试的动作，如 `{"consumed":2}`；成功后清空 |
 | 本地备注 | local_note | TEXT | 否 | 同步条目的内容只读，自己的补充写这里，同步不覆盖 |
+| Claude 会话 | claude_session_id | TEXT | 否 | §15 新增：关联的 Claude Code 会话 id（一个任务一个，可换），空 = 未关联 |
+| 任务目录 | work_dir | TEXT | 否 | §15 新增：所关联会话的 cwd，或“新开会话”时所选目录；AI 预填工时据此跑 `git log` |
 
 project / person 表（3.5 新增）：
 
@@ -167,6 +169,11 @@ ALTER TABLE memo ADD COLUMN local_note        TEXT NOT NULL DEFAULT '';
 ALTER TABLE memo ADD COLUMN project_remote    INTEGER NOT NULL DEFAULT 0;  -- 实现时新增：项目取自远端（弹窗只读，13.3）
 CREATE UNIQUE INDEX IF NOT EXISTS uq_memo_external ON memo(source, external_type, external_id);
 PRAGMA user_version = 2;
+
+-- §15 迁移：user_version 2 → 3（Claude 会话联动；两列均可空，旧数据不变）
+ALTER TABLE memo ADD COLUMN claude_session_id TEXT;
+ALTER TABLE memo ADD COLUMN work_dir          TEXT;
+PRAGMA user_version = 3;
 ```
 
 ## 4. MVP 功能清单
@@ -344,11 +351,12 @@ workMemo/
 │   │   ├── agent.rs             # 3.6：Agent 会话、工具定义与执行、确认卡
 │   │   └── sync.rs              # 第 5 步：飞书/禅道拉取预览与确认写入、回写（过大再拆 feishu.rs / zentao.rs）
 │   ├── capabilities/default.json
-│   ├── tauri.release.conf.json  # 第 14 节：仅 CI 合并，开启 createUpdaterArtifacts
 │   ├── icons/
 │   ├── Cargo.toml
 │   └── tauri.conf.json
-├── .github/workflows/release.yml # 第 14 节：推 v* 标签构建并发布
+├── scripts/                     # 第 14 节：tauri.mjs（build 时签名）、latest-json.mjs（生成更新清单）
+├── .claude/skills/release/      # 第 14 节：发版步骤
+├── CHANGELOG.md                 # 更新说明来源
 ├── docs/
 │   └── design.md                # 本文档
 ├── index.html
@@ -366,7 +374,7 @@ workMemo/
 | `list_memos` | `query: { type?, status?: [], tag?, source?, project_id?, person_id?, has_questions?, due_from?, due_to?, created_from?, created_to?, keyword?, page = 1, page_size = 20 }` | 查询列表，返回 `{ list, total }`；`page_size = 0` 表示不分页、返回全部匹配条目（时间线/看板使用）；3.5 起每条带只读 `project_name`、`project_active`（停用项目小标变灰用）、`person_name`、`ai_questions`（无问题时为 `[]`），`source` 匹配渠道或提出人姓名，`project_id` / `person_id` 传 `0` 表示“无项目 / 无提出人”，`has_questions = true` 即“待确认” |
 | `get_memo` | `id` | 查询单条 |
 | `create_memo` | `memo`（不含 id、时间字段；3.5 起 `source_person` 换成 `project_id?`、`person_id?`） | 新建，返回完整对象 |
-| `update_memo` | `id, memo, consumed_hours?` | 整体更新，返回更新后对象；3.5 起顺带删除值已改变字段的 AI 问题；第 5 步起同步条目的远端字段保持原值，改为已完成时同样回写（禅道任务带工时） |
+| `update_memo` | `id, memo, consumed_hours?, finish_comment?` | 整体更新，返回更新后对象；3.5 起顺带删除值已改变字段的 AI 问题；第 5 步起同步条目的远端字段保持原值，改为已完成时同样回写（禅道任务带工时） |
 | `list_dict` | `kind: "project" \| "person", include_inactive = false` | 3.5，返回 `[{ id, name, aliases, active, memo_count }]`（project 的 aliases 恒为空） |
 | `save_dict_item` | `kind, item: { id?, name, aliases?, active }` | 3.5，无 id 新建（同名停用项则重新启用并返回它）、有 id 改名/改别名/停用启用；重名报错 |
 | `delete_dict_item` | `kind, id` | 3.5，仅 `memo_count = 0` 可删，否则报错“已被 N 条备忘使用，只能停用” |
@@ -374,7 +382,7 @@ workMemo/
 | `agent_send` | `text` | 3.6，追加用户消息并跑循环，返回 `AgentView { messages: [{ role: "user" \| "assistant", text }], pending?: { action_id, items: [{ op, memo_id?, title, changes: [{ field, before, after }], needs_hours? }] } }`；未配置 AI 时报错“未配置 AI” |
 | `agent_confirm` | `action_id, approve: bool, hours?: { [memo_id]: number }` | 3.6，执行或取消待确认操作并继续循环，返回 `AgentView`；有写入时 Rust 发 `memos-changed` 事件，列表刷新 |
 | `agent_reset` | 无 | 3.6，清空会话 |
-| `set_memo_status` | `id, status, consumed_hours?` | 仅改状态；同步条目改为 `done` 时触发回写（禅道任务带 `consumed_hours`），回写失败不回滚本地状态，见 13.4；已完成但回写待重试的条目再次以 `done` 调用 = 用新工时重试（Q10） |
+| `set_memo_status` | `id, status, consumed_hours?, finish_comment?` | 仅改状态；同步条目改为 `done` 时触发回写（禅道任务带 `consumed_hours`；§15 起 `finish_comment` 非空时作为 finish 的 comment），回写失败不回滚本地状态，见 13.4；已完成但回写待重试的条目再次以 `done` 调用 = 用新工时重试（Q10） |
 | `delete_memo` | `id` | 删除 |
 | `list_tags` | 无 | 已用标签去重列表 |
 | `get_settings` | 无 | 返回 AI 配置（api_key 掩码）；第 5 步起含同步配置（app_secret、禅道密码同样掩码）及所选禅道项目 `zentao_projects: [{ id, name }]` |
@@ -390,6 +398,16 @@ workMemo/
 | `ai_summarize` | `from, to, kind: "daily" \| "weekly"` | A3，返回 Markdown |
 | `is_debug` | 无 | 第 14 节，开发版返回 true，前端据此不检查更新 |
 | `ai_parse_query` | `question` | A4，返回筛选条件；3.5 起项目/人员已映射为 `project_id` / `person_id`，不在启用清单的名称放在 `unknown: [str]` 供筛选栏提示 |
+| `claude_status` | 无 | §15，只读检测：`{ claude_path, claude_version, tether_path, tether_version, tether_supported, opener }`，`opener` 为实际打开方式 tether / wt / pwsh / powershell / console，未装 Claude 为 null |
+| `claude_list_sessions` | `dir?` | §15，本机 Claude 会话 `[{ id, title, cwd, last_active }]`，按最后活动倒序；给 `dir` 时只返回 cwd 为该目录或其子目录的 |
+| `claude_link_session` | `id, session_id: string \| null, cwd: string \| null` | §15，关联 / 取消关联，返回更新后条目；`cwd` 为会话目录，只在任务还没有工作目录时填上，取消关联不清目录；不改 `updated_at` |
+| `claude_open_session` | `id` | §15，`claude --resume <id>`（启动目录 = 会话自己的 cwd，记录里没有时退回工作目录）；会话文件已不在时报错“会话已不存在（可能已被清理）” |
+| `claude_new_session` | `id, dir, prompt` | §15，生成 UUID，先把会话 id 存到任务上（任务没有工作目录时顺带存 `dir`）再启动 `claude --session-id <uuid> -n <标题> [<prompt>]`；启动失败则撤销会话 id。返回更新后条目 |
+| `set_work_dir` | `id, dir: string \| null` | §15，单独设置 / 清除工作目录（与会话无关）；`dir` 须是已存在的绝对路径目录，否则报错“目录不存在：…”；不改 `updated_at`。返回更新后条目 |
+| `list_work_dirs` | 无 | §15，条目用过的工作目录（去重，最近修改的在前，至多 50 个） |
+| `work_dir_info` | `dir` | §15，`{ exists, git }`：`git -C <dir> rev-parse --is-inside-work-tree`（无窗口，3 秒超时），前端按目录缓存 |
+| `open_work_dir` | `id` | §15，`explorer.exe <工作目录>` 打开资源管理器 |
+| `ai_prefill_finish` | `id` | §15，完成禅道任务弹窗的预填 `{ hours, basis, comment, source: "ai" \| "rule" \| "zentao" \| "none", commits, ai_error }`；从不因 AI / git / 禅道失败而报错，只回退 |
 
 ## 10. 页面设计
 
@@ -425,7 +443,8 @@ workMemo/
 - 删除不在列表中提供，统一在编辑弹窗内（见 10.2）。
 - 第 5 步：顶栏 [⟳ 同步]（拉取中转圈、禁用）是唯一的同步入口（无启动/定时同步）。点击后 `sync_preview`：没有变化 → `ElMessage`“已是最新”，不弹窗；有变化 → 弹出**同步预览**（`SyncPreviewDialog.vue`），确认后提示新增/更新/完成/移除条数（有跳过时附“已跳过 N 条：本地已修改”），刷新列表，左侧导航底部更新“已同步 HH:mm”。待回写的重试在点击时自动进行、不需确认，结果附在提示中，⚠ 随列表刷新。同步条目标题前显示来源小标（飞书 / 禅道，禅道用青色以免与“完成”绿色混淆），点击打开 `external_url`；`sync_error` 非空时显示 ⚠，悬停看原因。
 - 第 5 步同步预览弹窗：顶部“飞书、禅道有 N 项变化，已勾选 M 项”；按 **新增 / 更新 / 完成 / 来源已移除** 分组（左侧色条区分，空组不显示），每组标题带全选勾选框（部分勾选显示半选）与“已选 / 总数”；每条有勾选框（默认全选）、来源小标与标题。新增显示类型（AI 判定）、项目（清单中没有的标“新建”）、截止；更新/完成显示字段“前 → 后”；移除说明“条目保留，标 ⚠”。底部显示待回写重试结果与问题，[取消]（什么都不写；未勾选/取消的变化不记为拒绝，下次同步再出现）[确认同步 M 项]（M = 0 时禁用）。
-- 第 5 步：禅道任务条目切到“已完成”时先弹小窗“本次消耗工时 [0] 小时”，确认后才调用 `set_memo_status`；取消则不改状态。
+- 第 5 步：禅道任务条目切到“已完成”时先弹小窗“本次消耗工时 [0] 小时”，确认后才调用 `set_memo_status`；取消则不改状态。§15 起该小窗打开时 AI 预填工时与“完成说明”，见 15.3。
+- §15：装了 Claude Code 时，时间线行 / 看板卡片显示 [›_ Claude] 小标：已关联会话的常显，点击 `claude_open_session`（会话已不存在则提示并可新开）；未关联的悬停时出现，点击打开“新开 Claude 会话”弹窗。只有工作目录（没关联会话，或没装 Claude）时改为常显的中性色 [📁 目录末段] 小标，点击弹出小菜单：打开文件夹 / 新开 Claude 会话（装了 Claude 时）/ 更改目录（系统目录选择框，即时 `set_work_dir`）。
 - 3.5 项目：筛选行加“项目”下拉（启用项目 + “无项目”）；时间线行、看板卡片在标题后显示项目小标（停用项目照常显示名称，颜色变灰）。
 - 3.5 追问：有问题的条目显示“❓ 待确认 N”，点击弹出小气泡（`AiQuestions.vue`）：
 
@@ -486,6 +505,9 @@ workMemo/
 - 渠道为可输入下拉，预置：飞书、会议、口头、禅道、邮件。
 - 3.5：项目、提出人为可搜索下拉（`el-select filterable allow-create`），选项为启用清单（人员按名称和别名搜索）；当前值是停用项时仍显示其名称（标“已停用”）。输入清单外名称回车，提示“『xx』不在清单中，加入清单？”，确认后 `save_dict_item` 新建并选中，取消则清空输入。
 - 第 5 步：同步条目的标题、内容、截止时间只读（以远端为准，下次同步会覆盖；项目在远端有值时也只读）；状态、优先级、标签、本地备注（`local_note`，仅同步条目显示该输入框）可改，见 13.3。
+- §15：编辑已有条目时，标签下方加两行，相互独立、都即时生效（不经过“保存”），新建条目保存后才能设置：
+  - “工作目录”：目录下拉（其他条目用过的目录 + 最近的 Claude 会话目录，去重）+ [浏览…] + [清除]，下面一行小字“Git 仓库 ✓ / 非 Git 目录，预填工时查不到提交 / 目录不存在”。不依赖 Claude，未装 Claude 也显示。
+  - “Claude”：会话下拉（标题 · 目录末段 · 相对时间）+ [打开] + [新开会话]；关联的会话不在工作目录（或其子目录）下时，下面一行小字“会话目录与工作目录不同：<会话目录> [改用会话目录]”。未装 Claude 时显示提示。见 15.2。
 
 ### 10.3 生成总结弹窗
 
@@ -545,6 +567,8 @@ workMemo/
 └──────────────────────────────────────────────┘
 ```
 
+§15 在“关于”上方加只读的“Claude 会话”分组：`Claude Code：已安装 v2.1.348 / 未检测到`、`Tether：v0.8.1（不支持一键打开，需 ≥0.9.0）/ v0.9.0（支持一键打开）/ 未安装`、`打开方式：Tether / Windows Terminal / …`，带 [重新检测]。
+
 ## 11. 开发计划
 
 | 步骤 | 内容 | 完成标准（可验证） |
@@ -554,8 +578,9 @@ workMemo/
 | 3. AI | 依次：设置页与 `ai_test_connection` → A1 → A4 → A2 → A3 | 用 DeepSeek/Qwen/Kimi 任一配置“测试连接”成功；A1 快速录入“张三说下周三前导出报表加一列”回车后立即入库，随后自动补全出正确的类型/提出人/日期并提示“已识别，点此修改”，已手动改过的字段不被覆盖；A4“上周张三提的未完成需求”筛选正确、无 SQL 生成；A2 预览后才替换；A3 生成周报可复制；删除 api_key 后核心功能照常 |
 | 3.5 项目/人员 + AI 追问 | 依次：`user_version` 迁移框架与 0→1 迁移 → 清单 command 与设置抽屉 → 弹窗下拉与“加入清单？” → 项目筛选与小标 → A1/A4 带清单 → 追问存储、气泡、`answer_ai_question`、导航“待确认” | 用含提出人的旧库启动：数据完好、`user_version = 1`、旧提出人去重出现在人员清单且条目仍显示原提出人、`source_person` 列已删除；改名后所有条目显示新名；被引用的项目删除被拒、停用后下拉不见但老条目仍显示；弹窗输入新名称可加入清单；项目筛选与小标正确；清单有“张三(老张)”时录入“老张说…”提出人填张三；录入“小王说周三前…”（清单有王小明、王小红）条目立即入库，提示“有 2 个问题待确认”，点选项后字段填入、问题消失，忽略后也消失，导航计数随之变化；AI 调用期间手动填了项目，则不覆盖也不追问项目；A4“项目A 张三提的”筛选正确 |
 | 3.6 Agent 对话面板 | 依次：`agent.rs` 工具定义与读工具 → 循环与步数上限 → 写工具确认卡与 `agent_confirm` → 面板 UI 与 `Ctrl J` → 上下文裁剪 | DeepSeek/Qwen/Kimi 各配置一次：“明天要做什么”只读、直接回答且结果与时间线一致；“把张三的需求都标成进行中”出现一张含 N 项“待处理→进行中”的卡片，点“取消”数据不变，重发后点“确认执行”全部生效、列表自动刷新；“给项目A加一条需求：…”卡片列出新建字段；“删除 xx”必出卡片；执行前在列表手改了该条则确认时报“已被修改”；构造需 >8 步的指令时停止并提示；[清空] 后上下文消失；未配置 AI 时面板显示“去设置”；全程无 SQL 由 AI 生成 |
-| 4. 打包 | `npm run tauri build` 产出 NSIS 安装包（`bundle.targets` 已改为 `["nsis"]`），编写 README；检查更新与发布流水线见第 14 节（代码已就绪，**尚未打包、未发版**，待生成签名密钥） | 产出 `.exe` 安装包（约 5–10 MB）；本机安装后能启动并走通步骤 1~3.6；卸载重装后原数据仍在；推 `v0.1.1` 标签后 release 含安装包、`.sig`、`latest.json`，装着 0.1.0 的机器启动后弹出更新并能装上 |
+| 4. 打包 | `npm run tauri build` 产出 NSIS 安装包（`bundle.targets` 已改为 `["nsis"]`），编写 README；检查更新与本机发版流程见第 14 节（代码与 `scripts/`、发版 skill 已就绪，**尚未打包、未发版**，待生成签名密钥） | 产出 `.exe` 安装包（约 5–10 MB）；本机安装后能启动并走通步骤 1~3.6；卸载重装后原数据仍在；有私钥时 `npm run tauri build` 额外产出 `.sig`；按第 14 节发布 `v0.1.1` 后 release 含安装包、`.sig`、`latest.json`，装着 0.1.0 的机器启动后弹出更新并能装上 |
 | 5. 飞书/禅道同步 | 依次：迁移脚本 → 设置页与两个“测试连接” → 禅道拉取 → 飞书拉取 → 完成回写 → 同步预览与确认；设计见第 13 节 | 旧库升级后原数据完好、`user_version = 2`；两个“测试连接”成功；设置里点“从禅道获取项目”列出未关闭项目（勾“含已关闭”后含已关闭的），可搜索、多选，保存后所选项目出现在项目清单（停用的被重新启用），取消勾选后清单不变；未选项目时点“同步”提示“请先在设置中选择禅道项目”、不拉取禅道；同步的禅道任务/Bug 只来自所选项目且带上该项目（无项目或其他项目的 Bug 不出现）；取消勾选某项目后，其已同步条目不再更新、不进预览、不被标“来源已移除”，本地完成仍回写禅道；点“同步”后所选项目中禅道指派给我且未关闭的任务/Bug、飞书负责人是我的记录各出现一次，再点一次不重复；远端改标题/截止后再同步本地随之更新；远端关闭后本地变已完成；远端改派他人后本地显示 ⚠ 来源已移除；本地完成禅道任务（填 1 小时）、Bug、飞书记录后，远端分别变为已完成/已解决/完成值；断网时完成 → 本地仍已完成且显示 ⚠，恢复网络再同步后回写成功、⚠ 消失；启动应用与放置不动都不会自动同步；点“同步”无变化时提示“已是最新”、不弹窗，有变化时弹出预览（新增/更新/完成/来源已移除分组、默认全选、新增显示 AI 判定的类型与项目“新建”标记），点“取消”本地不变，取消勾选部分条目后确认只写入勾选的、其余下次同步再出现，预览开着时在列表改了某条则确认后该条被跳过并提示“已跳过 1 条：本地已修改”；前端任何接口返回中都看不到 app_secret/密码明文 |
+| 15. Claude 会话联动 + AI 预填工时 | 依次：2→3 迁移（先在真实库备份的副本上验证）→ 会话扫描与检测 → 打开命令构造（可单测）→ 弹窗下拉与新开会话 → 行/卡片快捷入口 → 设置检测状态 → 完成弹窗预填（git → 规则估算 → AI → 回退）与完成说明回写；设计见第 15 节 | 旧库启动后 `user_version = 3`、原数据逐字段不变；编辑弹窗的 Claude 下拉默认只列任务目录下的会话、按最后活动排序，切“全部”列出全部，选中后任务目录变为该会话 cwd；[打开] 在 Tether（≥0.9.0）或 Windows Terminal 中 `claude --resume` 打开该会话、工作目录正确；删掉会话文件后点打开提示“会话已不存在（可能已被清理）”并可新开；[新开会话] 可选最近目录或浏览，初始提示可改可清空，启动后任务立即记下会话 id 与目录，在 Claude 中看到以任务标题命名的会话；未装 Claude 时入口隐藏、弹窗显示提示；设置显示 Claude / Tether 版本与是否支持一键打开；完成一个有目录的禅道任务：弹窗先显示“AI 预填中…”，随后填入工时、“依据：…”与完成说明，改过的字段不被覆盖，确认后禅道任务备注为该说明（留空时为“由 workMemo 标记完成”）；断开 AI 或目录不是 git 仓库时弹窗照常可用，依据显示“规则估算/禅道剩余，未经 AI”；任何情况下不确认就不回写 |
 
 ## 12. 待确认问题
 
@@ -575,7 +600,9 @@ workMemo/
 
 - 2026-12-15 新增（禅道项目选择）：设置 → 禅道 [从禅道获取项目] 用已保存的服务器/账号/密码取项目列表（默认未关闭，可切换含已关闭），可搜索、多选；只同步所选项目（项目 → 执行 → 任务；Bug 按 Bug 自身的 `project` 过滤，无项目的不同步）；未选项目时禅道不拉取，预览提示“请先在设置中选择禅道项目”；保存设置时所选项目按禅道名称加入项目清单（沿用新增/重新启用规则），取消勾选不移除、不停用；取消勾选项目下已同步的条目保持原样：不再更新、不进预览、不标“来源已移除”，本地完成仍回写。选择存 setting 表 `zentao_projects`（JSON），数据库结构不变。
 
-2026-12-15 新增（检查更新，见第 14 节）：照 Tether 用 `tauri-plugin-updater` + GitHub Releases 的 `latest.json`；启动 3 秒后自动检查（设置可关）+ 设置“关于”手动检查；发布改用 GitHub Actions（Tether 是本机构建后 `gh release create`）；更新签名用 workMemo 独立密钥，不复用 Tether 的；只做 Windows / NSIS。安装包本身仍不做代码签名（Windows SmartScreen 可能提示）。
+2026-12-15 新增（检查更新，见第 14 节）：照 Tether 用 `tauri-plugin-updater` + GitHub Releases 的 `latest.json`；启动 3 秒后自动检查（设置可关）+ 设置“关于”手动检查；发布与 Tether 相同：本机构建签名安装包、由 CHANGELOG 生成 `latest.json` 后 `gh release create` 手动上传，不用 CI（2026-12-16 改定，原拟 GitHub Actions）；私钥密码存 Windows 凭据管理器；更新签名用 workMemo 独立密钥，不复用 Tether 的；只做 Windows / NSIS。安装包本身仍不做代码签名（Windows SmartScreen 可能提示）。
+
+2026-12-16 新增（§15 Claude 会话联动与 AI 预填工时，用户已定）：一个任务关联一个 Claude 会话（可换），编辑弹窗与行/卡片快捷入口；下拉默认按任务目录过滤、可切“全部”，选中即关联、任务目录改为会话 cwd；未关联时“新开会话”由用户选目录（最近的 Claude 目录 + 浏览，默认任务目录），初始提示 = 标题 + 内容、确认前可改可清空，会话 id 与目录立即存到任务上；会话文件不在时提示“会话已不存在（可能已被清理）”并可新开；未装 Claude 隐藏入口；设置只读显示 Claude / Tether 检测状态。打开方式：Tether ≥ 0.9.0 用其 `--new` CLI，否则 Windows Terminal → pwsh → powershell → 新控制台。完成禅道任务时 AI 预填工时与完成说明（只预填，确认后才提交），提交匹配先任务号后时间窗口，规则估算的 2 小时 / 0.5 小时暂为代码常量、不进设置。**本地重新打开任务不会在禅道中重新激活**（维持 13.4 只回写“完成”的规则）。
 
 3.5 / 3.6 待确认（当前按括号内默认处理）：
 
@@ -607,6 +634,7 @@ workMemo/
 | 本地可改 | `status`、`priority`、`tags`、`local_note`；同步不覆盖 |
 | 远端完成/关闭 | 禅道任务 `done`/`closed`/`cancel`、Bug `resolved`/`closed`、飞书状态 = 完成值 → 本地置 `done`（写 `completed_at`）。本地重新打开后，若远端仍是完成状态，下次同步会再次置完成 |
 | 不再属于我 | 远端改派他人或已不在结果集 → 保留条目，`sync_error = '来源已移除'`，状态不动；重新出现则清空 |
+| 不在结果集 → 逐条单查（禅道，2026-12-16） | 所选项目范围内、本地未完成、却不在拉取结果中的条目（如任务完成后其执行被关闭，拉取跳过已关闭执行），预览时逐条 `GET /tasks/{id}` / `GET /bugs/{id}`（串行，每次同步最多 50 条，超出的本次不动并在预览提示中说明，下次继续；已标“来源已移除”的也查，排在最后）：远端已完成/关闭/取消（Bug 已解决/关闭）→ 进“完成”组，并按单查结果更新标题等远端字段（单查结果不在所选项目中时保留本地项目）；存在但未完成 → 来源已移除；404 / 已删除 → 来源已移除；网络或其他错误 → 本次不动，预览提示中说明。范围外的条目不单查 |
 | 新条目默认值 | `type = task`、`priority = medium`、`source_channel` 为“飞书”/“禅道” |
 | 类型（AI 判定，Q12） | 只对预览中的**新增**条目判定：每次预览把全部新增条目（标题 + 内容前 100 字）合成**一次** AI 请求（A7），id 为预览内编号，输出 `{"items":[{"id":1,"type":"task\|requirement"}]}`，Rust 端白名单校验（id 须为本次新增、type 须为枚举，其余丢弃）。判定结果显示在预览中，确认时按它新建；已在本地的条目从不重新判定，用户改过的类型永不覆盖。AI 未配置、调用失败或拿不准 → 工作事项（`task`） |
 
@@ -662,20 +690,68 @@ workMemo/
 - `tauri.conf.json` 的 `plugins.updater`：`endpoints` 为 `https://github.com/tongxin-77/workMemo/releases/latest/download/latest.json`（只认正式 release，draft / prerelease 不算），`windows.installMode = "passive"`，`pubkey` 为更新签名公钥（当前是占位符 `REPLACE_WITH_WORKMEMO_UPDATER_PUBKEY`，换成真公钥前无法校验更新包）。
 - 启动 3 秒后自动检查一次（设置 → 关于“启动时自动检查更新”可关，存 localStorage `workmemo.update.auto`）：有新版本且不是“跳过此版本”的版本时直接弹出更新对话框；失败 / 离线只写控制台。
 - 设置 → 关于：显示当前版本，[检查更新] 显示“正在检查… / 已是最新版本 / 发现新版本 x / 检查失败：…”，发现新版本必弹对话框（不受跳过影响）。开发版（`is_debug`）不检查。
-- 对话框：旧版本 → 新版本、发布日期、更新说明（`latest.json` 的 notes，即标签说明）；[下载并安装] 显示下载进度，下载完 Windows 安装程序（passive）启动、应用自动退出，装完重新打开；[稍后] 下次启动再提示；[跳过此版本] 自动检查不再弹该版本。数据库在 app_data 目录，升级不受影响。
+- 对话框：旧版本 → 新版本、发布日期、更新说明（`latest.json` 的 notes，取自 `CHANGELOG.md`）；[下载并安装] 显示下载进度，下载完 Windows 安装程序（passive）启动、应用自动退出，装完重新打开；[稍后] 下次启动再提示；[跳过此版本] 自动检查不再弹该版本。数据库在 app_data 目录，升级不受影响。
 
-**发布**（`.github/workflows/release.yml`）
+**发布**（照 Tether：本机构建、手动上传，不用 CI；完整步骤见 `.claude/skills/release/SKILL.md`）
 
-1. 同步改版本号：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（三处一致，`Cargo.lock` 随 `cargo check` 更新），提交。
-2. 打附注标签，标签说明即更新说明：`git tag -a v0.1.1 -m "新增：…"`，`git push origin main v0.1.1`。
-3. 工作流在 `windows-latest` 上校验标签与 `tauri.conf.json` 版本一致，用 `tauri-action` 合并 `src-tauri/tauri.release.conf.json`（`createUpdaterArtifacts: true`）构建 NSIS 安装包并签名，创建正式 release，上传安装包、`.sig` 与 `latest.json`（`updaterJsonPreferNsis`）。
-4. 验证：`curl -sL https://github.com/tongxin-77/workMemo/releases/latest/download/latest.json` 的 `version` 为新版本。
+- `npm run tauri` 经 `scripts/tauri.mjs` 调用 tauri CLI，除 `build` 外参数原样透传（`npm run tauri dev` 不变）。`build` 时若存在私钥 `%USERPROFILE%\.tauri\workmemo.key`，从 Windows 凭据管理器（普通凭据 `workmemo-updater-signing`）读密码，只经环境变量 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 传给 tauri 子进程，并以 `--config` 开启 `createUpdaterArtifacts`，额外产出 `.sig`；已设置这两个环境变量时优先使用。找不到私钥时照常构建无签名安装包并警告。
 
-`createUpdaterArtifacts` 只在 CI 开启：本机 `npm run tauri build` 没有私钥也能打包（与 Tether 只在找到私钥时开启同理）。
+1. 维护 `CHANGELOG.md`：`[未发布]` 条目移到 `## [X.Y.Z] - 日期` 段。
+2. 同步改版本号：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（三处一致，`Cargo.lock` 随构建更新）。
+3. `npm run tauri build` → `src-tauri/target/release/bundle/nsis/workmemo_X.Y.Z_x64-setup.exe` 与 `.sig`。
+4. `node scripts/latest-json.mjs X.Y.Z <路径>/latest.json`（signature 为 .sig 内容，notes 取 CHANGELOG 中该版本及更早各段，url 指向该 release 的安装包）；`--release-notes` 模式生成只含该版本段的 release 说明。
+5. 提交、打标签 `vX.Y.Z` 并推送；`gh release create vX.Y.Z <安装包> <.sig> latest.json --repo tongxin-77/workMemo --notes-file … --latest`（正式 release，不能是 draft / prerelease）。
+6. 验证：`curl -sL https://github.com/tongxin-77/workMemo/releases/latest/download/latest.json` 的 `version` 为新版本、`signature` 与本地 `.sig` 一致。
 
 **签名密钥**（一次性；私钥不进仓库、不出现在日志）
 
 1. `npx tauri signer generate -w "$env:USERPROFILE\.tauri\workmemo.key"`，按提示设密码。
-2. 把输出的公钥（即 `workmemo.key.pub` 的内容）填入 `tauri.conf.json` 的 `plugins.updater.pubkey`，提交。
-3. `Get-Content "$env:USERPROFILE\.tauri\workmemo.key" -Raw | gh secret set TAURI_SIGNING_PRIVATE_KEY -R tongxin-77/workMemo`；`gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD -R tongxin-77/workMemo`（交互输入密码）。
-4. 私钥丢失则已安装的版本再也无法自动更新（只能手动装新版），须备份。不复用 Tether 的密钥：两个应用互相隔离，一方泄露不波及另一方。
+2. `cmdkey /generic:workmemo-updater-signing /user:workmemo /pass`：把私钥密码存入 Windows 凭据管理器（交互输入，不进命令历史）。
+3. 把输出的公钥（即 `workmemo.key.pub` 的内容）填入 `tauri.conf.json` 的 `plugins.updater.pubkey`，提交。
+4. 私钥与密码备份到密码管理器：私钥丢失则已安装的版本再也无法自动更新（只能手动装新版）。不复用 Tether 的密钥：两个应用互相隔离，一方泄露不波及另一方。
+
+## 15. Claude 会话联动与 AI 预填工时
+
+> 2026-12-16 用户已定（见第 12 节）。代码：`src-tauri/src/claude.rs`（会话扫描、检测、打开命令）、`src-tauri/src/prefill.rs`（git 提交、规则估算、AI 预填）；前端 `WorkDirField.vue`、`ClaudeLink.vue`、`ClaudeNewDialog.vue`、`ClaudeChip.vue`、`HoursDialog.vue`、`utils/claude.ts`、`utils/claudeState.ts`。
+
+### 15.1 会话文件（本地调查结论，内部格式）
+
+- 位置：`<CLAUDE_CONFIG_DIR 或 %USERPROFILE%\.claude>\projects\<编码目录>\<session-id>.jsonl`；默认 30 天自动清理（`cleanupPeriodDays`）。
+- 解析一律宽松：跳过未知类型和坏行；**cwd 取自记录本身，从不解码目录名**；没有 cwd 的会话无法打开，不列出。
+- 只读需要的部分（会话文件合计可达数 GB）：开头 50 行取 `sessionId`、`cwd`、首条用户消息；标题从文件末尾往前按 256 KB 分块找，遇到的第一条 `{"type":"ai-title","aiTitle":…}` 即最后一条（找到即停，最多读 32 MB），其次最后一条 `{"type":"last-prompt","lastPrompt":…}`，再次首条用户消息（截断 60 字）。最后活动时间取文件修改时间。按 (路径, 修改时间, 大小) 缓存解析结果。实测本机 426 个会话：首次扫描约 1.8 秒（debug 构建），缓存后约 0.2 秒。
+- custom-title 记录格式未核实，暂不使用。
+
+### 15.2 关联与打开
+
+- 一个任务一个会话（可换）：`memo.claude_session_id` + `memo.work_dir`（3.3）。关联、取消关联、改工作目录都即时写库、不改 `updated_at`（不影响同步与 Agent 确认卡的改动检测）。
+- 工作目录与会话相互独立：可以只设目录不关联会话（`set_work_dir`，AI 预填工时照样按它查 git 提交，见 15.3）。规则：关联会话时任务**没有**工作目录 → 用会话 cwd 填上；**已有**且不同 → 保留，编辑弹窗提示“会话目录与工作目录不同”并可一键“改用会话目录”；取消关联**不**清目录；新开会话同样只在没有目录时存目录。
+- 下拉：`claude_list_sessions` 取全部，前端按工作目录过滤（cwd 为该目录或其子目录，比较时统一分隔符、忽略大小写），可切“全部”；任务无目录或该目录下没有会话时默认“全部”。新开会话弹窗的目录默认工作目录。
+- 打开已关联会话：`claude --resume <id>`，启动目录 = 会话自己的 cwd（Claude 按目录找会话，工作目录可能与之不同；会话记录里没有 cwd 时退回工作目录）；会话文件已不在 → “会话已不存在（可能已被清理）”，可新开。
+- 新开会话：workMemo 生成 UUID v4，先存会话 id（及目录，规则同上），再启动 `claude --session-id <uuid> -n "<任务标题>" "<初始提示>"`（提示为空则不传）；启动失败撤销会话 id。
+- 检测：Claude 取 `%USERPROFILE%\.local\bin\claude.exe`，否则 PATH；版本取 `claude --version`。Tether 取注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tether` 的 `InstallLocation`（去引号）与 `DisplayVersion`，否则 `%LOCALAPPDATA%\tether\tether.exe`（版本未知 = 不支持）。wt / pwsh / powershell 在 PATH 与 `%LOCALAPPDATA%\Microsoft\WindowsApps` 中找。
+- 打开方式（`std::process::Command` 逐个 `.arg()` + `.current_dir()`，不拼 `cmd /c` 字符串；构造为纯函数 `build_launch`，单测覆盖各路径）：
+
+| 条件 | 命令 |
+| --- | --- |
+| Tether 版本 ≥ 0.9.0 | 续：`tether.exe --new --cwd <dir> --name <标题> --resume <id>`（已在 Tether 中打开的会话只切过去，`--name` 被忽略）；新：`tether.exe --new --cwd <dir> --name <标题> -- <claude.exe> --session-id <uuid> -n <标题> [<提示>]`。`--` 之后的参数不能含 `"`（Tether 拆分命令不认转义，否则退出码 2），故把其中的 `"` 成对换成中文引号 “ ”；等 Tether 进程最多 5 秒：非 0 退出则把 stderr 作为错误提示，仍在运行（首个实例）或退出码 0（转发给已运行实例）视为成功 |
+| 否则有 wt.exe | `wt.exe -d <dir> <claude.exe> …`；参数中的 `;` 写成 `\;`（wt 的子命令分隔符），`"` 保留原文 |
+| 否则 pwsh / powershell | `-NoLogo -NoExit -EncodedCommand <Base64(UTF-16LE)>`，脚本为 `& '<claude.exe>' '<参数>' …`，单引号字面量（`'` 及 ‘ ’ ‚ ‛ 双写），新控制台 |
+| 都没有 | 直接在新控制台（CREATE_NEW_CONSOLE）运行 `claude.exe …`，不经 cmd |
+
+### 15.3 完成禅道任务时 AI 预填（`ai_prefill_finish`）
+
+- 时机：完成弹窗（含禅道拒绝后的重试）一打开就调用；期间显示“✨ AI 预填中…”，工时与说明可直接填写，用户改过的字段不被晚到的预填覆盖；**确认前不提交任何东西**。
+- 禅道：用已保存的配置 `GET /tasks/{id}` 取 `estimate` / `consumed` / `left` / `realStarted`（失败则忽略）。
+- 有工作目录时（只看 `memo.work_dir`，有没有关联会话都一样；`std::process::Command` 跑 `git -C <dir> …`，无窗口，10 秒超时；不是仓库、没装 git、没配 `user.email` 时按“无提交”处理）：只取“我的”提交（`--author=<该仓库 git config user.email>`，`-F -i`，`--no-merges`，最多 100 条），先取说明中引用任务号的（`#<id>` / `task#<id>` / `任务#<id>`，`#12` 不匹配 `#123`）；没有则取时间窗口：禅道 `realStarted`（换算本地时间），否则条目创建时间，至今。窗口按作者时间在 Rust 中过滤，不用 `git --since`（它按提交者时间且遇到乱序会提前停止）。每条取时间、标题、`--shortstat`。
+- 规则估算：相邻提交间隔 > `GAP_HOURS`（2 小时）即分段，每段 = 末 − 首 + `PAD_HOURS`（0.5 小时），求和后按 0.5 取整（常量，暂不进设置）。
+- AI：输入任务标题 / 内容（前 1000 字）/ 本地备注、禅道工时、规则估算、提交列表；输出 `{hours, basis, comment}`，校验：`hours` 为 0~24 的数（按 0.5 取整，越界报错）、`basis` 非空（≤ 200 字）、`comment` ≤ 1000 字。无提交时即原流程（只有禅道工时与任务内容）。
+- 回退（AI 未配置 / 失败 / 校验不过）：有提交 → 规则估算，依据“规则估算：N 次提交、M 段工作，未经 AI”；否则禅道 `left` > 0 → 该值（≤ 24），依据“禅道剩余 X 小时，未经 AI”；否则 0。说明留空。
+- 回写：完成说明随 `set_memo_status` / `update_memo` 的 `finish_comment` 写入待回写动作（`{"consumed":2.5,"comment":"…"}`），非空时替换 finish 的固定 `comment`“由 workMemo 标记完成”；重试时同样可改。
+- 本地把已完成任务重新打开，**不会**在禅道中重新激活（13.4 只回写“完成”）。
+
+### 15.4 未核实 / 风险
+
+- 会话 JSONL 是 Claude Code 的内部格式，字段可能随版本变化；解析失败只会少显示标题，不影响打开。
+- Tether 0.9.0 的 CLI 尚未发布：Tether 路径只按约定（见上表）实现并单测，需装上 0.9.0 后实机验证。
+- wt.exe 会把命令行重新拼给子进程，含换行的初始提示在 wt 路径下的表现需实机确认（pwsh / Tether 路径不受影响）。
+- AI 估算的工时只作参考，最终以用户确认的值为准。

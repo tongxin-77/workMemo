@@ -8,6 +8,8 @@ import SummaryDialog from "../components/SummaryDialog.vue";
 import WindowCaps from "../components/WindowCaps.vue";
 import AgentPanel from "../components/AgentPanel.vue";
 import HoursDialog from "../components/HoursDialog.vue";
+import ClaudeNewDialog from "../components/ClaudeNewDialog.vue";
+import { claude, loadClaude } from "../utils/claudeState";
 import SyncPreviewDialog from "../components/SyncPreviewDialog.vue";
 import UpdateDialog from "../components/UpdateDialog.vue";
 import { initUpdater } from "../updater";
@@ -305,14 +307,14 @@ function removeChip(keys: (keyof QueryFilter)[]) {
 async function changeStatus(m: Memo, status: MemoStatus) {
   if (m.status === status) return;
   // 第 5 步：同步的禅道任务完成前先问本次消耗工时；取消则不改状态（看板卡片回到原列）
-  let hours: number | undefined;
+  let fin: { hours: number; comment: string } | undefined;
   if (status === "done" && isZentaoTask(m)) {
-    const h = await askHours(m);
-    if (h == null) return load();
-    hours = h;
+    const f = await askHours(m);
+    if (f == null) return load();
+    fin = f;
   }
   try {
-    const r = await setMemoStatus(m.id, status, hours);
+    const r = await setMemoStatus(m.id, status, fin?.hours, fin?.comment);
     flash(m.id);
     await load();
     if (status === "done" && r.source !== "local") {
@@ -405,8 +407,11 @@ onMounted(() => {
   loadDict().catch((e) => console.warn("list_dict", e));
   getSettings().catch((e) => console.warn("get_settings", e));
   initUpdater().catch((e) => console.warn("updater", e));
+  loadClaude();
   window.addEventListener("keydown", onKey);
 });
+// §15：关联 / 新开 Claude 会话后刷新列表
+watch(() => claude.changed, () => load());
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
   unlistenChanged?.();
@@ -615,6 +620,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
     <SummaryDialog v-model="summary.open" v-model:kind="summary.kind" :auto="summary.auto" @settings="openSettings" />
     <Settings v-model="settingsOpen" @dict-changed="onDictChanged" />
     <HoursDialog />
+    <ClaudeNewDialog />
     <SyncPreviewDialog :preview="preview" :busy="syncState.busy" @confirm="applySync" @cancel="cancelSync" />
     <UpdateDialog />
   </div>

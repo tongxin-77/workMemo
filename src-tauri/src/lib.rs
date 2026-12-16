@@ -1,10 +1,12 @@
 mod agent;
 mod ai;
+mod claude;
 mod commands;
 mod db;
 mod feishu;
 #[cfg(test)]
 mod mock;
+mod prefill;
 mod sync;
 mod zentao;
 
@@ -121,6 +123,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -167,6 +170,16 @@ pub fn run() {
             sync::feishu_test_connection,
             sync::zentao_test_connection,
             sync::zentao_list_projects,
+            claude::claude_status,
+            claude::claude_list_sessions,
+            claude::claude_link_session,
+            claude::claude_open_session,
+            claude::claude_new_session,
+            claude::set_work_dir,
+            claude::list_work_dirs,
+            claude::work_dir_info,
+            claude::open_work_dir,
+            prefill::ai_prefill_finish,
             is_debug,
         ])
         .run(tauri::generate_context!())

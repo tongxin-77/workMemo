@@ -681,6 +681,8 @@ mod tests {
             pending_writeback: None,
             local_note: String::new(),
             project_remote: false,
+            claude_session_id: None,
+            work_dir: None,
         }
     }
 

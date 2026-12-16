@@ -23,6 +23,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const REMOVED: &str = "来源已移除";
 /// 禅道已启用但没有选择项目时，同步不拉取禅道，预览给出此提示
 pub const ZT_NO_PROJECT: &str = "请先在设置中选择禅道项目";
+/// 每次同步最多逐条单查的“不在拉取结果中”的禅道条目数（13.3）
+const LOOKUP_CAP: usize = 50;
 const WB_FAIL: &str = "回写失败：";
 /// 禅道拒绝了回写（多为工时不被接受）；前端据此提示补填工时重试
 pub const WB_REJECTED: &str = "回写失败：禅道拒绝";
@@ -250,8 +252,16 @@ fn stamp(conn: &Connection, id: i64) -> Result<Option<String>, String> {
 
 /// 一个来源的（完整）拉取结果与本地对比，只读，结果追加到 out。
 /// 远端已完成/不属于我而本地没有的不新建；本地未完成、却不在结果中的条目计划标“来源已移除”。
-/// scope：只在这些项目名内判定“来源已移除”（禅道 = 所选项目；取消勾选的项目下的条目不动），None = 不限
-fn plan_source(conn: &Connection, source: &str, items: &[Remote], scope: Option<&HashSet<String>>, out: &mut Vec<Planned>) -> Result<(), String> {
+/// scope：只在这些项目名内判定“来源已移除”（禅道 = 所选项目；取消勾选的项目下的条目不动），None = 不限；
+/// unknown：不在结果中、但本次未能核实（单查失败 / 超出上限）的 (external_type, external_id)，不判定“来源已移除”
+fn plan_source(
+    conn: &Connection,
+    source: &str,
+    items: &[Remote],
+    scope: Option<&HashSet<String>>,
+    unknown: &HashSet<(String, String)>,
+    out: &mut Vec<Planned>,
+) -> Result<(), String> {
     let e = |e: rusqlite::Error| e.to_string();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for it in items {
@@ -344,7 +354,7 @@ fn plan_source(conn: &Connection, source: &str, items: &[Remote], scope: Option<
             .map_err(e)?
     };
     for (id, ty, ext, title, project) in gone {
-        if seen.contains(&(ty.clone(), ext.clone())) {
+        if seen.contains(&(ty.clone(), ext.clone())) || unknown.contains(&(ty.clone(), ext.clone())) {
             continue;
         }
         if scope.is_some_and(|s| !project.is_some_and(|p| s.contains(&p))) {
@@ -367,6 +377,63 @@ fn plan_source(conn: &Connection, source: &str, items: &[Remote], scope: Option<
         out.push(Planned { item, remote: None, stamp: stamp(conn, id)?.unwrap_or_default() });
     }
     Ok(())
+}
+
+/// 13.3：所选项目范围内、本地未完成、却不在拉取结果中的禅道条目（如所在执行已关闭），逐条单查真实状态（串行，最多 LOOKUP_CAP 条），
+/// 查到的追加到 items 交给 plan_source：已完成/关闭 → 完成；未完成 → 来源已移除（mine 置 false）；404/已删除 → 不追加，即来源已移除。
+/// 已标“来源已移除”的也查（排在最后），以便旧版本误标的条目在远端完成后得以置完成。
+/// 返回本次未能核实的条目（单查失败 / 超出上限），它们本次保持不动；失败与超限写入 errors
+async fn lookup_missing(
+    db: &Db,
+    client: &zentao::Client,
+    items: &mut Vec<Remote>,
+    scope: &HashSet<String>,
+    errors: &mut Vec<String>,
+) -> Result<HashSet<(String, String)>, String> {
+    let seen: HashSet<(String, String)> = items.iter().map(|r| (r.ext_type.clone(), r.ext_id.clone())).collect();
+    let missing: Vec<(String, String, String)> = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let mut st = conn
+            .prepare(
+                "SELECT m.external_type, m.external_id, p.name FROM memo m JOIN project p ON p.id = m.project_id
+                 WHERE m.source = 'zentao' AND m.status <> 'done' ORDER BY m.sync_error = ?1, m.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st.query_map([REMOVED], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).map_err(|e| e.to_string())?;
+        rows.filter_map(Result::ok)
+            .filter(|(ty, ext, p): &(String, String, String)| scope.contains(p) && !seen.contains(&(ty.clone(), ext.clone())))
+            .collect()
+    };
+    let mut unknown = HashSet::new();
+    if missing.len() > LOOKUP_CAP {
+        errors.push(format!("禅道：{} 条本地条目不在拉取结果中，本次只核对前 {LOOKUP_CAP} 条，其余保持不变，下次同步继续", missing.len()));
+    }
+    let (mut failed, mut first_err) = (0, String::new());
+    for (i, (ty, ext, project)) in missing.into_iter().enumerate() {
+        if i >= LOOKUP_CAP {
+            unknown.insert((ty, ext));
+            continue;
+        }
+        match client.lookup(&ty, &ext).await {
+            Ok(Some(mut r)) => {
+                r.mine &= r.done; // 未完成却不在所选项目的列表中 → 来源已移除（原规则）
+                r.project = r.project.or(Some(project));
+                items.push(r);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                failed += 1;
+                if first_err.is_empty() {
+                    first_err = e;
+                }
+                unknown.insert((ty, ext));
+            }
+        }
+    }
+    if failed > 0 {
+        errors.push(format!("禅道：{failed} 条不在拉取结果中的条目核对失败，本次保持不变（{first_err}）"));
+    }
+    Ok(unknown)
 }
 
 /// 写入一条已确认的计划（在调用方的事务中）；返回 false = 预览后本地已修改（或已被建出），跳过
@@ -465,12 +532,21 @@ fn apply_item(conn: &Connection, p: &Planned, r: &mut SyncResult) -> Result<bool
 
 /// 禅道任务“本次消耗工时”写入待回写动作（仅在已排队时）
 pub fn set_consumed(conn: &Connection, id: i64, hours: f64) -> Result<(), String> {
+    set_finish(conn, id, hours, None)
+}
+
+/// §15：同上，另带“完成说明”（非空时作为 finish 的 comment，替换固定的“由 workMemo 标记完成”）
+pub fn set_finish(conn: &Connection, id: i64, hours: f64, comment: Option<&str>) -> Result<(), String> {
     if !hours.is_finite() || !(0.0..=1000.0).contains(&hours) {
         return Err("工时需为 0~1000 之间的数字".into());
     }
+    let mut action = serde_json::json!({"consumed": hours});
+    if let Some(c) = comment.map(str::trim).filter(|c| !c.is_empty()) {
+        action["comment"] = c.chars().take(2000).collect::<String>().into();
+    }
     conn.execute(
         "UPDATE memo SET pending_writeback = ?1 WHERE id = ?2 AND pending_writeback IS NOT NULL AND source = 'zentao' AND external_type = 'task'",
-        params![serde_json::json!({"consumed": hours}).to_string(), id],
+        params![action.to_string(), id],
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
@@ -486,14 +562,16 @@ pub async fn flush(db: &Db, remotes: &Remotes, id: i64) -> Result<(), String> {
         (db::get_memo(&conn, id)?, local_now(&conn)?, tz_offset(&conn)?)
     };
     let Some(pending) = m.pending_writeback.as_deref().filter(|_| m.status == "done" && m.is_synced()) else { return Ok(()) };
-    let hours = serde_json::from_str::<serde_json::Value>(pending).ok().and_then(|v| v["consumed"].as_f64()).unwrap_or(0.0);
+    let action = serde_json::from_str::<serde_json::Value>(pending).unwrap_or_default();
+    let hours = action["consumed"].as_f64().unwrap_or(0.0);
+    let comment = action["comment"].as_str().unwrap_or_default();
     let ext = m.external_id.clone().unwrap_or_default();
     let res: Result<(), String> = match (m.source.as_str(), m.external_type.as_deref()) {
         ("zentao", Some(ty)) => match &remotes.zentao {
             None => Err(format!("{WB_FAIL}禅道未启用或配置不完整")),
             Some(cfg) => {
                 let c = zentao::Client::new(cfg)?;
-                let r = if ty == "bug" { c.resolve_bug(&ext, &now).await } else { c.finish_task(&ext, hours, &now, offset).await };
+                let r = if ty == "bug" { c.resolve_bug(&ext, &now).await } else { c.finish_task(&ext, hours, comment, &now, offset).await };
                 r.map_err(|e| match e {
                     WbError::Rejected(m) => format!("{WB_REJECTED}（{m}）"),
                     WbError::Other(m) => format!("{WB_FAIL}{m}"),
@@ -580,7 +658,7 @@ pub async fn preview(db: &Db, store: &PendingPlan, remotes: &Remotes, config_err
     let mut plan: Vec<Planned> = Vec::new();
     if let Some(cfg) = remotes.feishu.as_ref().filter(|_| wants("feishu")) {
         match feishu::Client::new(cfg)?.pull(offset).await {
-            Ok(items) => plan_source(&*lock()?, "feishu", &items, None, &mut plan)?,
+            Ok(items) => plan_source(&*lock()?, "feishu", &items, None, &HashSet::new(), &mut plan)?,
             Err(e) => errors.push(format!("飞书：{e}")),
         }
     }
@@ -596,8 +674,12 @@ pub async fn preview(db: &Db, store: &PendingPlan, remotes: &Remotes, config_err
             let mut st = conn.prepare("SELECT external_type, external_id FROM memo WHERE source = 'zentao'").map_err(|e| e.to_string())?;
             st.query_map([], |x| Ok((x.get(0)?, x.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect()
         };
-        match zentao::Client::new(cfg)?.pull(&known).await {
-            Ok(items) => plan_source(&*lock()?, "zentao", &items, Some(&scope), &mut plan)?,
+        let client = zentao::Client::new(cfg)?;
+        match client.pull(&known).await {
+            Ok(mut items) => {
+                let unknown = lookup_missing(db, &client, &mut items, &scope, &mut errors).await?;
+                plan_source(&*lock()?, "zentao", &items, Some(&scope), &unknown, &mut plan)?
+            }
             Err(e) => errors.push(format!("禅道：{e}")),
         }
     }
@@ -800,6 +882,10 @@ mod tests {
                 // 任务每页只给 2 条（服务端页大小），靠 total 翻页
                 ("GET", p) if p.starts_with("/executions/") => list("tasks", &s["tasks"][seg(p)], 2),
                 ("POST", p) if s["down"] == true && (p.ends_with("/finish") || p.ends_with("/resolve")) => {
+                    (500, json!({"error": "服务器内部错误"}))
+                }
+                // get500 = ["101", …]：单查这些任务时返回 500
+                ("GET", p) if p.starts_with("/tasks/") && s["get500"].as_array().is_some_and(|a| a.contains(&json!(seg(p)))) => {
                     (500, json!({"error": "服务器内部错误"}))
                 }
                 ("GET", p) if p.starts_with("/tasks/") => match task_of(&s, &seg(p)) {
@@ -1060,6 +1146,145 @@ mod tests {
         assert_eq!((m.status.as_str(), m.pending_writeback, m.sync_error.as_str()), ("done", None, ""));
     }
 
+    /// 首次同步后（本地有 101、104、201、206），把任务移进已关闭的执行 12（拉取会跳过）
+    fn move_to_closed_execution(s: &mut Value, idx: usize) -> &mut Value {
+        let t = s["tasks"]["11"].as_array_mut().unwrap().remove(idx);
+        let arr = s["tasks"]["12"].as_array_mut().unwrap();
+        arr.push(t);
+        arr.last_mut().unwrap()
+    }
+
+    #[test]
+    fn zentao_missing_items_looked_up_individually() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            // 104 改派他人（未完成）后所在执行关闭；101 完成（顺带改名）后所在执行关闭
+            let t = move_to_closed_execution(&mut s, 3);
+            t["assignedTo"] = json!("lisi");
+            t["status"] = json!("doing");
+            let t = move_to_closed_execution(&mut s, 0);
+            t["status"] = json!("done");
+            t["assignedTo"] = json!("closed");
+            t["name"] = json!("任务A（已完成）");
+            // 206 已解决且不再出现在项目 Bug 列表中；201 被删除（单查 404）
+            s["bugs"][5]["status"] = json!("resolved");
+            s["bugs"][5]["project"] = json!(0);
+            s["bugs"].as_array_mut().unwrap().remove(0);
+        }
+        let before = dump(&db);
+        let store = PendingPlan::default();
+        let pv = run(preview(&db, &store, &remotes, vec![], None)).unwrap();
+        assert!(pv.errors.is_empty(), "{:?}", pv.errors);
+        assert_eq!(kinds(&pv), ["101:complete", "104:remove", "201:remove", "206:complete"]);
+        assert_eq!(dump(&db), before, "预览不写库");
+        for p in ["/api.php/v1/tasks/101", "/api.php/v1/tasks/104", "/api.php/v1/bugs/201", "/api.php/v1/bugs/206"] {
+            assert_eq!(srv.count("GET", p), 1, "{p}");
+        }
+        let ids: Vec<i64> = pv.items.iter().map(|i| i.id).collect();
+        let r = apply_plan(&db, &store, &pv.preview_id, &ids).unwrap();
+        assert_eq!((r.completed, r.removed), (2, 2), "{r:?}");
+        let a = by_ext(&db, "task", "101");
+        assert_eq!((a.status.as_str(), a.title.as_str(), a.sync_error.as_str()), ("done", "任务A（已完成）", ""));
+        assert!(a.completed_at.is_some());
+        assert_eq!(by_ext(&db, "bug", "206").status, "done");
+        assert_eq!(by_ext(&db, "bug", "206").project_name.as_deref(), Some("演示项目甲"), "单查无项目时保留本地项目");
+        for (ty, id) in [("task", "104"), ("bug", "201")] {
+            let m = by_ext(&db, ty, id);
+            assert_eq!((m.status.as_str(), m.sync_error.as_str()), ("todo", REMOVED), "{ty} {id}");
+        }
+    }
+
+    #[test]
+    fn zentao_stale_removed_mark_rechecked_and_completed() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        // 旧版本已把 101 误标为来源已移除
+        db.lock().unwrap().execute("UPDATE memo SET sync_error = ?1 WHERE external_id = '101'", [REMOVED]).unwrap();
+        move_to_closed_execution(&mut state.lock().unwrap(), 0)["status"] = json!("done");
+        let r = run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        assert_eq!(r.completed, 1, "{r:?}");
+        let a = by_ext(&db, "task", "101");
+        assert_eq!((a.status.as_str(), a.sync_error.as_str()), ("done", ""));
+    }
+
+    #[test]
+    fn zentao_lookup_error_leaves_item_untouched() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            move_to_closed_execution(&mut s, 0)["status"] = json!("done");
+            s["get500"] = json!(["101"]);
+        }
+        let pv = run(preview(&db, &PendingPlan::default(), &remotes, vec![], None)).unwrap();
+        assert!(pv.items.is_empty(), "{:?}", kinds(&pv));
+        assert!(pv.errors.len() == 1 && pv.errors[0].contains("核对") && pv.errors[0].contains("500"), "{:?}", pv.errors);
+        let r = run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        assert_eq!((r.completed, r.removed), (0, 0));
+        let a = by_ext(&db, "task", "101");
+        assert_eq!((a.status.as_str(), a.sync_error.as_str()), ("todo", ""));
+        assert_eq!(srv.count("GET", "/api.php/v1/tasks/101"), 2);
+    }
+
+    #[test]
+    fn zentao_out_of_scope_items_not_looked_up() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let both = Remotes { zentao: Some(zt_cfg(&srv.base, &[(1, "演示项目甲"), (4, "未选项目")])), ..Default::default() };
+        run(run_sync(&db, &both, vec![], None)).unwrap();
+        state.lock().unwrap()["tasks"]["41"][0]["status"] = json!("done");
+        let only1 = Remotes { zentao: Some(zt_cfg(&srv.base, &[(1, "演示项目甲")])), ..Default::default() };
+        let pv = run(preview(&db, &PendingPlan::default(), &only1, vec![], None)).unwrap();
+        assert!(pv.items.is_empty(), "{:?}", kinds(&pv));
+        assert_eq!(srv.count("GET", "/api.php/v1/tasks/"), 0, "范围外与列表中的条目都不单查");
+        assert_eq!(srv.count("GET", "/api.php/v1/bugs/"), 0);
+        assert_eq!(by_ext(&db, "task", "410").status, "todo");
+    }
+
+    #[test]
+    fn zentao_lookup_cap() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        {
+            let c = db.lock().unwrap();
+            let pid = db::project_ref(&c, "演示项目甲").unwrap();
+            for i in 0..(LOOKUP_CAP + 1) {
+                c.execute(
+                    "INSERT INTO memo (title, type, status, priority, project_id, source, external_type, external_id) VALUES ('x', 'task', 'todo', 'medium', ?1, 'zentao', 'task', ?2)",
+                    params![pid, (9001 + i).to_string()],
+                )
+                .unwrap();
+            }
+        }
+        let pv = run(preview(&db, &PendingPlan::default(), &remotes, vec![], None)).unwrap();
+        assert_eq!(srv.count("GET", "/api.php/v1/tasks/90"), LOOKUP_CAP);
+        assert_eq!(pv.items.len(), LOOKUP_CAP, "单查 404 → 来源已移除；超出上限的不动");
+        assert!(pv.items.iter().all(|i| i.kind == "remove"));
+        let last = (9001 + LOOKUP_CAP).to_string();
+        assert!(pv.items.iter().all(|i| i.external_id != last));
+        assert!(pv.errors.len() == 1 && pv.errors[0].contains(&LOOKUP_CAP.to_string()), "{:?}", pv.errors);
+    }
+
     #[test]
     fn zentao_list_projects_shape() {
         let _s = serial();
@@ -1180,6 +1405,38 @@ mod tests {
         assert_eq!(srv.count("POST", "/api.php/v1/tasks/101/finish"), 0);
         assert_eq!(srv.count("POST", "/api.php/v1/bugs/201/resolve"), 0);
         assert_eq!(srv.count("POST", "/api.php/v1/bugs/206/resolve"), 0);
+    }
+
+    #[test]
+    fn zentao_finish_sends_custom_comment() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        let task = by_ext(&db, "task", "101").id;
+        {
+            let c = db.lock().unwrap();
+            db::set_memo_status(&c, task, "done").unwrap();
+            set_finish(&c, task, 1.5, Some("  完成登录页改造：\n- 修复 \"记住我\"  ")).unwrap();
+            let m = db::get_memo(&c, task).unwrap();
+            assert_eq!(m.pending_writeback.as_deref(), Some(r#"{"comment":"完成登录页改造：\n- 修复 \"记住我\"","consumed":1.5}"#));
+        }
+        run(flush(&db, &remotes, task)).unwrap();
+        let fin = srv.reqs().into_iter().find(|q| q.path == "/api.php/v1/tasks/101/finish").unwrap();
+        assert_eq!(fin.body["currentConsumed"], 1.5);
+        assert_eq!(fin.body["comment"], "完成登录页改造：\n- 修复 \"记住我\"");
+        // 空说明 = 固定备注
+        let c = db.lock().unwrap();
+        let t2 = by_ext_conn(&c, "task", "104");
+        db::set_memo_status(&c, t2, "done").unwrap();
+        set_finish(&c, t2, 1.0, Some("   ")).unwrap();
+        assert_eq!(db::get_memo(&c, t2).unwrap().pending_writeback.as_deref(), Some(r#"{"consumed":1.0}"#));
+    }
+
+    fn by_ext_conn(c: &Connection, ty: &str, id: &str) -> i64 {
+        c.query_row("SELECT id FROM memo WHERE external_type = ?1 AND external_id = ?2", params![ty, id], |r| r.get(0)).unwrap()
     }
 
     #[test]
