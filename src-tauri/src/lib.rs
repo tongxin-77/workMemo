@@ -107,12 +107,20 @@ fn start_due_notifier(app: AppHandle) {
     });
 }
 
+/// 开发版（debug）不检查更新：前端据此禁用“检查更新”
+#[tauri::command]
+fn is_debug() -> bool {
+    cfg!(debug_assertions)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -159,6 +167,7 @@ pub fn run() {
             sync::feishu_test_connection,
             sync::zentao_test_connection,
             sync::zentao_list_projects,
+            is_debug,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

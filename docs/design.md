@@ -329,7 +329,9 @@ workMemo/
 │   │   ├── MemoDialog.vue       # 新建/编辑弹窗（含 AI 整理）
 │   │   ├── SummaryDialog.vue    # 生成总结弹窗
 │   │   ├── AiQuestions.vue      # 3.5：待确认问题气泡（行/卡片/弹窗共用）
-│   │   └── AgentPanel.vue       # 3.6：Agent 对话面板
+│   │   ├── AgentPanel.vue       # 3.6：Agent 对话面板
+│   │   └── UpdateDialog.vue     # 第 14 节：更新对话框
+│   ├── updater.ts               # 第 14 节：检查更新、下载安装
 │   ├── App.vue
 │   └── main.js
 ├── src-tauri/                   # 后端（Rust）
@@ -342,9 +344,11 @@ workMemo/
 │   │   ├── agent.rs             # 3.6：Agent 会话、工具定义与执行、确认卡
 │   │   └── sync.rs              # 第 5 步：飞书/禅道拉取预览与确认写入、回写（过大再拆 feishu.rs / zentao.rs）
 │   ├── capabilities/default.json
+│   ├── tauri.release.conf.json  # 第 14 节：仅 CI 合并，开启 createUpdaterArtifacts
 │   ├── icons/
 │   ├── Cargo.toml
 │   └── tauri.conf.json
+├── .github/workflows/release.yml # 第 14 节：推 v* 标签构建并发布
 ├── docs/
 │   └── design.md                # 本文档
 ├── index.html
@@ -384,6 +388,7 @@ workMemo/
 | `ai_enrich_memo` | `id` | A1，解析该条原句、只补全空/默认字段并写库，返回更新后对象 |
 | `ai_refine_requirement` | `content` | A2，返回四段结构 |
 | `ai_summarize` | `from, to, kind: "daily" \| "weekly"` | A3，返回 Markdown |
+| `is_debug` | 无 | 第 14 节，开发版返回 true，前端据此不检查更新 |
 | `ai_parse_query` | `question` | A4，返回筛选条件；3.5 起项目/人员已映射为 `project_id` / `person_id`，不在启用清单的名称放在 `unknown: [str]` 供筛选栏提示 |
 
 ## 10. 页面设计
@@ -549,7 +554,7 @@ workMemo/
 | 3. AI | 依次：设置页与 `ai_test_connection` → A1 → A4 → A2 → A3 | 用 DeepSeek/Qwen/Kimi 任一配置“测试连接”成功；A1 快速录入“张三说下周三前导出报表加一列”回车后立即入库，随后自动补全出正确的类型/提出人/日期并提示“已识别，点此修改”，已手动改过的字段不被覆盖；A4“上周张三提的未完成需求”筛选正确、无 SQL 生成；A2 预览后才替换；A3 生成周报可复制；删除 api_key 后核心功能照常 |
 | 3.5 项目/人员 + AI 追问 | 依次：`user_version` 迁移框架与 0→1 迁移 → 清单 command 与设置抽屉 → 弹窗下拉与“加入清单？” → 项目筛选与小标 → A1/A4 带清单 → 追问存储、气泡、`answer_ai_question`、导航“待确认” | 用含提出人的旧库启动：数据完好、`user_version = 1`、旧提出人去重出现在人员清单且条目仍显示原提出人、`source_person` 列已删除；改名后所有条目显示新名；被引用的项目删除被拒、停用后下拉不见但老条目仍显示；弹窗输入新名称可加入清单；项目筛选与小标正确；清单有“张三(老张)”时录入“老张说…”提出人填张三；录入“小王说周三前…”（清单有王小明、王小红）条目立即入库，提示“有 2 个问题待确认”，点选项后字段填入、问题消失，忽略后也消失，导航计数随之变化；AI 调用期间手动填了项目，则不覆盖也不追问项目；A4“项目A 张三提的”筛选正确 |
 | 3.6 Agent 对话面板 | 依次：`agent.rs` 工具定义与读工具 → 循环与步数上限 → 写工具确认卡与 `agent_confirm` → 面板 UI 与 `Ctrl J` → 上下文裁剪 | DeepSeek/Qwen/Kimi 各配置一次：“明天要做什么”只读、直接回答且结果与时间线一致；“把张三的需求都标成进行中”出现一张含 N 项“待处理→进行中”的卡片，点“取消”数据不变，重发后点“确认执行”全部生效、列表自动刷新；“给项目A加一条需求：…”卡片列出新建字段；“删除 xx”必出卡片；执行前在列表手改了该条则确认时报“已被修改”；构造需 >8 步的指令时停止并提示；[清空] 后上下文消失；未配置 AI 时面板显示“去设置”；全程无 SQL 由 AI 生成 |
-| 4. 打包 | `npm run tauri build` 产出 NSIS 安装包，编写 README | 产出 `.exe` 安装包（约 5–10 MB）；本机安装后能启动并走通步骤 1~3.6；卸载重装后原数据仍在 |
+| 4. 打包 | `npm run tauri build` 产出 NSIS 安装包（`bundle.targets` 已改为 `["nsis"]`），编写 README；检查更新与发布流水线见第 14 节（代码已就绪，**尚未打包、未发版**，待生成签名密钥） | 产出 `.exe` 安装包（约 5–10 MB）；本机安装后能启动并走通步骤 1~3.6；卸载重装后原数据仍在；推 `v0.1.1` 标签后 release 含安装包、`.sig`、`latest.json`，装着 0.1.0 的机器启动后弹出更新并能装上 |
 | 5. 飞书/禅道同步 | 依次：迁移脚本 → 设置页与两个“测试连接” → 禅道拉取 → 飞书拉取 → 完成回写 → 同步预览与确认；设计见第 13 节 | 旧库升级后原数据完好、`user_version = 2`；两个“测试连接”成功；设置里点“从禅道获取项目”列出未关闭项目（勾“含已关闭”后含已关闭的），可搜索、多选，保存后所选项目出现在项目清单（停用的被重新启用），取消勾选后清单不变；未选项目时点“同步”提示“请先在设置中选择禅道项目”、不拉取禅道；同步的禅道任务/Bug 只来自所选项目且带上该项目（无项目或其他项目的 Bug 不出现）；取消勾选某项目后，其已同步条目不再更新、不进预览、不被标“来源已移除”，本地完成仍回写禅道；点“同步”后所选项目中禅道指派给我且未关闭的任务/Bug、飞书负责人是我的记录各出现一次，再点一次不重复；远端改标题/截止后再同步本地随之更新；远端关闭后本地变已完成；远端改派他人后本地显示 ⚠ 来源已移除；本地完成禅道任务（填 1 小时）、Bug、飞书记录后，远端分别变为已完成/已解决/完成值；断网时完成 → 本地仍已完成且显示 ⚠，恢复网络再同步后回写成功、⚠ 消失；启动应用与放置不动都不会自动同步；点“同步”无变化时提示“已是最新”、不弹窗，有变化时弹出预览（新增/更新/完成/来源已移除分组、默认全选、新增显示 AI 判定的类型与项目“新建”标记），点“取消”本地不变，取消勾选部分条目后确认只写入勾选的、其余下次同步再出现，预览开着时在列表改了某条则确认后该条被跳过并提示“已跳过 1 条：本地已修改”；前端任何接口返回中都看不到 app_secret/密码明文 |
 
 ## 12. 待确认问题
@@ -569,6 +574,8 @@ workMemo/
 - 2026-12-15 改定：**取消启动同步与定时同步**（含设置项），只在点 [同步] 时进行；拉取结果须人工确认：先预览（不写库），按条勾选后一次写入，取消不写；未勾选的不记为拒绝。完成回写仍自动进行，失败的待回写在点 [同步] 时自动重试、不进预览。数据库结构不变，`sync_on_startup` / `sync_interval_min` 旧设置行忽略。
 
 - 2026-12-15 新增（禅道项目选择）：设置 → 禅道 [从禅道获取项目] 用已保存的服务器/账号/密码取项目列表（默认未关闭，可切换含已关闭），可搜索、多选；只同步所选项目（项目 → 执行 → 任务；Bug 按 Bug 自身的 `project` 过滤，无项目的不同步）；未选项目时禅道不拉取，预览提示“请先在设置中选择禅道项目”；保存设置时所选项目按禅道名称加入项目清单（沿用新增/重新启用规则），取消勾选不移除、不停用；取消勾选项目下已同步的条目保持原样：不再更新、不进预览、不标“来源已移除”，本地完成仍回写。选择存 setting 表 `zentao_projects`（JSON），数据库结构不变。
+
+2026-12-15 新增（检查更新，见第 14 节）：照 Tether 用 `tauri-plugin-updater` + GitHub Releases 的 `latest.json`；启动 3 秒后自动检查（设置可关）+ 设置“关于”手动检查；发布改用 GitHub Actions（Tether 是本机构建后 `gh release create`）；更新签名用 workMemo 独立密钥，不复用 Tether 的；只做 Windows / NSIS。安装包本身仍不做代码签名（Windows SmartScreen 可能提示）。
 
 3.5 / 3.6 待确认（当前按括号内默认处理）：
 
@@ -606,8 +613,8 @@ workMemo/
 ### 13.4 完成回写
 
 - `set_memo_status(id, 'done', consumed_hours?)` 且 `source != local`：先提交本地状态，再调远端；失败则保留本地已完成，写 `sync_error`（原因）与 `pending_writeback`（如 `{"consumed":1}`），列表显示 ⚠，下次同步先重试，成功后两者清空。只回写“完成”，其他状态变更不回写。
-- 禅道任务：`POST /api.php/v1/tasks/{id}/finish`，body `{ currentConsumed: 工时, finishedDate: "当前时间", comment: "由 workMemo 标记完成" }`。
-- 禅道 Bug：`POST /api.php/v1/bugs/{id}/resolve`，body `{ resolution: "fixed", resolvedBuild: "trunk", resolvedDate: "当前时间" }`。
+- 禅道任务：`POST /api.php/v1/tasks/{id}/finish`，body `{ currentConsumed: 工时, left: 0, realStarted, finishedDate: "当前时间", comment: "由 workMemo 标记完成" }`。finish 需要 realStarted；未开始的任务取当前时间（2026-12-15 经用户在真实禅道上遇到的报错「实际开始不能为空」确认）：先 `GET /tasks/{id}`：若 `status` 已是 `done` / `closed` / `cancel`（如本地重新打开后再完成；重新打开不回写），不再 finish，视为回写成功（清空 `pending_writeback` 与回写 ⚠）；否则带回已有 realStarted——API 返回的是 UTC ISO（见 13.5），先换算为本地 `YYYY-MM-DD HH:MM:SS`（与 finishedDate 同格式同时区，晚于当前时间则取当前时间），为空 / `0000-00-00…` / 读取失败时取当前时间。原样带回 ISO 会被禅道按字符串比较判为「实际完成不能小于实际开始」（2026-12-15 用户真实遇到）。不发总消耗 `consumed`，以免覆盖已记录工时。
+- 禅道 Bug：`POST /api.php/v1/bugs/{id}/resolve`，body `{ resolution: "fixed", resolvedBuild: "trunk", resolvedDate: "当前时间" }`；先 `GET /bugs/{id}`，`status` 已是 `resolved` / `closed` 时不再 resolve，视为回写成功。
 - 飞书：`PUT …/records/{record_id}`，body `{ "fields": { 状态字段: 完成值 } }`；同一表的写请求串行，避免官方提示的写冲突（1254291）。
 
 ### 13.5 接口清单与授权
@@ -621,7 +628,7 @@ workMemo/
 | 禅道 | 项目列表 | `GET /projects?page=&limit=` | 设置里勾选用；`{page, total, limit, projects: [{id, name, status, …}]}` |
 | 禅道 | 我的任务 | 所选项目 → `GET /projects/{id}/executions` → `GET /executions/{id}/tasks` | **无“指派给我”接口**，遍历后按 `assignedTo` == 我的账号过滤；跳过 `status = closed` 的执行 |
 | 禅道 | 我的 Bug | 所选项目 → `GET /projects/{id}/bugs` | 同上过滤，并按 Bug 的 `project` == 该项目过滤；`status`、`assignedTo` 兼容字符串与对象（如 `{account,…}`、`{code,name}`） |
-| 禅道 | 完成任务 / 解决 Bug | `POST /tasks/{id}/finish`、`POST /bugs/{id}/resolve` | finish 必填 `currentConsumed`、`finishedDate`；resolve 必填 `resolution`（`fixed` = 已解决），`resolvedBuild` 可选（填 `trunk` = 主干） |
+| 禅道 | 完成任务 / 解决 Bug | `POST /tasks/{id}/finish`、`POST /bugs/{id}/resolve` | finish 必填 `currentConsumed`、`finishedDate`，未开始的任务还须 `realStarted`（2026-12-15 已在真实禅道确认）；resolve 必填 `resolution`（`fixed` = 已解决），`resolvedBuild` 可选（填 `trunk` = 主干） |
 | 飞书 | 取 token | `POST https://accounts.feishu.cn/oauth/v3/token` | `grant_type=client_credentials`、`client_id`、`client_secret` → `access_token`、`expires_in`（≤2 小时，按 `expires_in` 提前刷新；JWT 较长）。旧接口 `POST /open-apis/auth/v3/tenant_access_token/internal`（`app_id`/`app_secret`）官方标为历史版本、不推荐 |
 | 飞书 | 查我的记录 | `POST /open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/search?page_size=500&page_token=…` | body `{ field_names, filter: { conjunction: "and", conditions: [{ field_name: 负责人字段, operator: "is", value: [open_id] }] } }`；按 `has_more`/`page_token` 翻页；记录含 `record_id`、`fields`、`record_url`（存为 `external_url`）；限 20 次/秒 |
 | 飞书 | 回写状态 | `PUT /open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/{record_id}` | 增量更新；单选、文本字段值均为字符串（单选值不存在会自动新建选项，故完成值须与选项完全一致） |
@@ -635,6 +642,7 @@ workMemo/
 > - `assignedTo`：`/products/{id}/bugs` 与 `/executions/{id}/tasks` 中为对象 `{id, account, realname, avatar}`，`/projects/{id}/bugs` 中为账号字符串——两种都要兼容（按 `account` 取）。Bug / 任务的 `status` 为字符串；Bug `deadline` 可为 null。
 > - 无权访问的项目：`/projects/{id}` 及其子列表返回 200 但内容为非 JSON 的跳转页（`text/html`），客户端按错误处理（该次禅道同步失败、不标“来源已移除”）。
 > - 执行项含 `project` 字段；任务项含整数 `project`、`execution`。
+> - 日期时间字段（如任务 `realStarted`、`finishedDate`）返回 **UTC ISO-8601**，如 `2026-12-15T10:08:12Z`（2026-12-15 在真实服务器确认）；写接口的时间我们按本地 `YYYY-MM-DD HH:MM:SS` 发送，禅道按字符串比较，故读来的时间带回前须换算为本地同格式（见 13.4）。
 
 **未核实 / 风险**（开发时用真实环境先验证）：
 - 禅道 finish 的 `currentConsumed` 官方标为 int，是否接受小数、是否接受 0（可能要求总消耗 > 0）未核实，见 Q10；resolve 不传 `resolvedBuild` 是否被服务端拒绝未核实，故固定传 `trunk`。
@@ -643,3 +651,31 @@ workMemo/
 - 飞书人员字段多人时 `is` 是否等于“包含我”未核实（官方要求 `is` 只传一个 ID），见 Q11；`feishu.cn/base/` URL 中 `table_id` 的具体参数位置官方只给了截图，未核实，解析失败时提示手填。
 - 飞书 search 返回的文本字段可能是字符串或 `[{type, text}]` 数组、日期字段可能为毫秒时间戳，返回格式未逐一核实，解析时兼容两种形式。
 - 自建应用开通权限后是否需发布新版本才生效，本次查阅页面未写明。
+
+## 14. 检查更新与发布流程
+
+照 Tether（`src/updater.ts`、`src-tauri/tauri.conf.json`、`capabilities/updater.json`）实现，界面按本应用风格。
+
+**客户端**
+
+- `tauri-plugin-updater`（`native-tls`、`system-proxy`）+ `tauri-plugin-process`（安装后 `relaunch`）；权限 `updater:default`、`process:allow-restart`。
+- `tauri.conf.json` 的 `plugins.updater`：`endpoints` 为 `https://github.com/tongxin-77/workMemo/releases/latest/download/latest.json`（只认正式 release，draft / prerelease 不算），`windows.installMode = "passive"`，`pubkey` 为更新签名公钥（当前是占位符 `REPLACE_WITH_WORKMEMO_UPDATER_PUBKEY`，换成真公钥前无法校验更新包）。
+- 启动 3 秒后自动检查一次（设置 → 关于“启动时自动检查更新”可关，存 localStorage `workmemo.update.auto`）：有新版本且不是“跳过此版本”的版本时直接弹出更新对话框；失败 / 离线只写控制台。
+- 设置 → 关于：显示当前版本，[检查更新] 显示“正在检查… / 已是最新版本 / 发现新版本 x / 检查失败：…”，发现新版本必弹对话框（不受跳过影响）。开发版（`is_debug`）不检查。
+- 对话框：旧版本 → 新版本、发布日期、更新说明（`latest.json` 的 notes，即标签说明）；[下载并安装] 显示下载进度，下载完 Windows 安装程序（passive）启动、应用自动退出，装完重新打开；[稍后] 下次启动再提示；[跳过此版本] 自动检查不再弹该版本。数据库在 app_data 目录，升级不受影响。
+
+**发布**（`.github/workflows/release.yml`）
+
+1. 同步改版本号：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（三处一致，`Cargo.lock` 随 `cargo check` 更新），提交。
+2. 打附注标签，标签说明即更新说明：`git tag -a v0.1.1 -m "新增：…"`，`git push origin main v0.1.1`。
+3. 工作流在 `windows-latest` 上校验标签与 `tauri.conf.json` 版本一致，用 `tauri-action` 合并 `src-tauri/tauri.release.conf.json`（`createUpdaterArtifacts: true`）构建 NSIS 安装包并签名，创建正式 release，上传安装包、`.sig` 与 `latest.json`（`updaterJsonPreferNsis`）。
+4. 验证：`curl -sL https://github.com/tongxin-77/workMemo/releases/latest/download/latest.json` 的 `version` 为新版本。
+
+`createUpdaterArtifacts` 只在 CI 开启：本机 `npm run tauri build` 没有私钥也能打包（与 Tether 只在找到私钥时开启同理）。
+
+**签名密钥**（一次性；私钥不进仓库、不出现在日志）
+
+1. `npx tauri signer generate -w "$env:USERPROFILE\.tauri\workmemo.key"`，按提示设密码。
+2. 把输出的公钥（即 `workmemo.key.pub` 的内容）填入 `tauri.conf.json` 的 `plugins.updater.pubkey`，提交。
+3. `Get-Content "$env:USERPROFILE\.tauri\workmemo.key" -Raw | gh secret set TAURI_SIGNING_PRIVATE_KEY -R tongxin-77/workMemo`；`gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD -R tongxin-77/workMemo`（交互输入密码）。
+4. 私钥丢失则已安装的版本再也无法自动更新（只能手动装新版），须备份。不复用 Tether 的密钥：两个应用互相隔离，一方泄露不波及另一方。

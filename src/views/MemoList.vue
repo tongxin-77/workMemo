@@ -9,6 +9,8 @@ import WindowCaps from "../components/WindowCaps.vue";
 import AgentPanel from "../components/AgentPanel.vue";
 import HoursDialog from "../components/HoursDialog.vue";
 import SyncPreviewDialog from "../components/SyncPreviewDialog.vue";
+import UpdateDialog from "../components/UpdateDialog.vue";
+import { initUpdater } from "../updater";
 import { afterDone, askHours } from "../utils/hours";
 import { lastSyncText, previewMessage, syncMessage } from "../utils/sync";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -402,6 +404,7 @@ onMounted(() => {
   load();
   loadDict().catch((e) => console.warn("list_dict", e));
   getSettings().catch((e) => console.warn("get_settings", e));
+  initUpdater().catch((e) => console.warn("updater", e));
   window.addEventListener("keydown", onKey);
 });
 onBeforeUnmount(() => {
@@ -613,6 +616,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
     <Settings v-model="settingsOpen" @dict-changed="onDictChanged" />
     <HoursDialog />
     <SyncPreviewDialog :preview="preview" :busy="syncState.busy" @confirm="applySync" @cancel="cancelSync" />
+    <UpdateDialog />
   </div>
 </template>
 

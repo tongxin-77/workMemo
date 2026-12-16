@@ -19,6 +19,7 @@ import {
 import DictSection from "../components/DictSection.vue";
 import { THEME_LABEL, type ThemeMode } from "../utils/theme";
 import { theme } from "../theme";
+import { checkNow, upd } from "../updater";
 
 const props = defineProps<{ modelValue: boolean }>();
 const emit = defineEmits<{ "update:modelValue": [boolean]; "dict-changed": [] }>();
@@ -121,7 +122,7 @@ function fill(s: Settings) {
 
 // 捕获阶段处理 Esc 并阻止传播，只关抽屉、不连带关闭下面的编辑弹窗
 function onKey(e: KeyboardEvent) {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || upd.open) return; // 更新对话框在上层时由它处理
   e.stopPropagation();
   close();
 }
@@ -394,6 +395,19 @@ const MAP: [keyof FeishuTable, string, string][] = [
             <p v-else class="help">启用后同步所选项目中指派给我、未关闭的任务和 Bug，本地完成时回写禅道。</p>
             <p class="tip">⚠ 飞书 App Secret、禅道密码同样明文保存在本机数据库中。</p>
           </section>
+
+          <!-- 关于与更新：即时生效，不经过“保存” -->
+          <section class="sec">
+            <div class="sec-h"><h3>关于</h3><span class="help">workMemo 备忘录</span></div>
+            <div class="about">
+              <div class="ab-v">
+                <b>当前版本 {{ upd.version || "…" }}</b>
+                <span v-if="upd.status" class="st" :class="upd.cls" role="status">{{ upd.status }}</span>
+              </div>
+              <button class="btn sm" :disabled="upd.dev || upd.checking" @click="checkNow(true)">{{ upd.checking ? "检查中…" : "检查更新" }}</button>
+            </div>
+            <button class="switch ab-auto" role="switch" :aria-checked="upd.auto" :disabled="upd.dev" @click="upd.auto = !upd.auto"><span class="t" />启动时自动检查更新</button>
+          </section>
         </div>
         <footer>
           <span v-if="dirty" class="help left">有未保存的修改；测试连接会先保存</span>
@@ -470,5 +484,14 @@ footer .left { margin-right: auto; }
 .badge { font-size: 11px; line-height: 18px; padding: 0 6px; border-radius: 5px; color: var(--ink-3); background: rgba(var(--c-ink), 0.06); white-space: nowrap; flex: none; }
 .badge.doing { color: var(--green); background: var(--green-bg); }
 .badge.suspended { color: var(--amber); background: var(--amber-bg); }
+/* 关于与更新 */
+.about { display: flex; align-items: center; gap: 12px; }
+.ab-v { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-right: auto; }
+.ab-v b { font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ab-v .st { font-size: 12.5px; color: var(--ink-3); overflow-wrap: anywhere; }
+.ab-v .st.ok { color: var(--green); }
+.ab-v .st.new { color: var(--accent); }
+.ab-v .st.bad { color: var(--red); }
+.ab-auto { margin: 8px 0 0 -6px; }
 .ztp-warn { padding: 6px 10px; border-radius: var(--r-sm); background: var(--amber-bg); color: var(--amber); font-size: 12.5px; }
 </style>
