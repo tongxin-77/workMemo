@@ -28,7 +28,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "REPLACE_WITH_WORKMEMO_UPDATER_PUBKEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQwRTYwMzg1MDc2MkZFNEIKUldSTC9tSUhoUVBtUVBSanQydEwyek54NXRnTEorajZ6b0tSYzg2OHpodUJWdFlBbTJVT05sdVoK",
       "endpoints": ["https://github.com/tongxin-77/workMemo/releases/latest/download/latest.json"],
       "windows": { "installMode": "passive" }
     }
