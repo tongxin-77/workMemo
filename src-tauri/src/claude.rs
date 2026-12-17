@@ -288,21 +288,29 @@ pub fn reg_value(out: &str, name: &str) -> Option<String> {
 
 /// 运行一个小命令（无窗口），超时则杀掉该子进程并返回 None
 pub fn run_quiet(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    run_output(program, args, timeout).map(|(_, out, _)| out)
+}
+
+/// 同上，返回 (是否成功退出, stdout, stderr)；§17 注册 MCP 时要看 `claude mcp …` 的退出码与错误输出
+pub fn run_output(program: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String, String)> {
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
     let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut s);
-        s
-    });
+    let read = |mut r: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut s = Vec::new();
+            let _ = r.read_to_end(&mut s);
+            String::from_utf8_lossy(&s).to_string()
+        })
+    };
+    let out = read(Box::new(child.stdout.take()?));
+    let err = read(Box::new(child.stderr.take()?));
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
@@ -310,11 +318,11 @@ pub fn run_quiet(program: &Path, args: &[&str], timeout: Duration) -> Option<Str
                 return None;
             }
         }
-    }
-    Some(String::from_utf8_lossy(&reader.join().ok()?).to_string())
+    };
+    Some((status.success(), out.join().ok()?, err.join().ok()?))
 }
 
-fn real_probe() -> Probe {
+pub(crate) fn real_probe() -> Probe {
     let reg = run_quiet(
         Path::new("reg.exe"),
         &["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tether"],
@@ -530,7 +538,7 @@ pub fn new_uuid() -> String {
 
 // ---------------------------------------------------------------- Commands
 
-fn root() -> Result<PathBuf, String> {
+pub(crate) fn root() -> Result<PathBuf, String> {
     default_root().ok_or_else(|| "找不到 Claude 配置目录".into())
 }
 

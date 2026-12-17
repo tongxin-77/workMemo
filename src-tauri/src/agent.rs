@@ -207,7 +207,7 @@ enum Ref {
 
 /// 部分更新；外层 None = 不改，`Some(None)` = 清空
 #[derive(Debug, Clone, Default)]
-struct Patch {
+pub(crate) struct Patch {
     title: Option<String>,
     content: Option<String>,
     r#type: Option<String>,
@@ -218,11 +218,14 @@ struct Patch {
     channel: Option<String>,
     due_date: Option<Option<String>>,
     tags: Option<String>,
+    /// §17：本地备注（MCP 可改；Agent 工具未开放）
+    local_note: Option<String>,
 }
 
-/// 待确认的写操作；stamp 为出卡时的 updated_at（清单条目无此列，用名称/别名/启用三元组代替）
+/// 待确认的写操作；stamp 为出卡时的 updated_at（清单条目无此列，用名称/别名/启用三元组代替）。
+/// §17 MCP 复用 plan / execute（校验、远端字段只读、字段“前 → 后”）
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Create(Patch),
     Update { id: i64, stamp: String, patch: Patch },
     Status { id: i64, stamp: String, status: String },
@@ -365,6 +368,7 @@ struct MemoArgs {
     channel: Option<String>,
     due_date: Option<String>,
     tags: Option<String>,
+    local_note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -501,6 +505,7 @@ fn patch_of(conn: &Connection, a: &MemoArgs) -> Result<Patch, String> {
         p.title = Some(t.to_string());
     }
     p.content = a.content.clone();
+    p.local_note = a.local_note.clone();
     p.r#type = ai::check_enum("type", ai::text(&a.r#type), &ai::TYPES)?;
     p.status = ai::check_enum("status", ai::text(&a.status), &ai::STATUSES)?;
     p.priority = ai::check_enum("priority", ai::text(&a.priority), &ai::PRIORITIES)?;
@@ -526,7 +531,7 @@ fn patch_of(conn: &Connection, a: &MemoArgs) -> Result<Patch, String> {
     Ok(p)
 }
 
-const FIELDS: [(&str, &str); 10] = [
+const FIELDS: [(&str, &str); 11] = [
     ("title", "标题"),
     ("type", "类型"),
     ("status", "状态"),
@@ -537,6 +542,7 @@ const FIELDS: [(&str, &str); 10] = [
     ("due_date", "截止"),
     ("tags", "标签"),
     ("content", "内容"),
+    ("local_note", "本地备注"),
 ];
 
 pub(crate) fn label(field: &str, v: &str) -> String {
@@ -566,6 +572,7 @@ fn shown_memo(m: &Memo, f: &str) -> String {
         "channel" => m.source_channel.clone(),
         "due_date" => m.due_date.clone().unwrap_or_default(),
         "tags" => m.tags.clone(),
+        "local_note" => m.local_note.clone(),
         _ => m.content.clone(),
     }
 }
@@ -594,6 +601,7 @@ fn shown_patch(conn: &Connection, p: &Patch, f: &str) -> Result<Option<(String, 
         "channel" => plain(&p.channel),
         "due_date" => p.due_date.as_ref().map(|d| (d.clone().unwrap_or_default(), false)),
         "tags" => plain(&p.tags),
+        "local_note" => plain(&p.local_note),
         _ => plain(&p.content),
     })
 }
@@ -647,7 +655,7 @@ fn check_remote_fields(m: &Memo, p: &Patch) -> Result<(), String> {
     ))
 }
 
-fn plan(conn: &Connection, name: &str, args: &str) -> Result<(Op, CardItem), String> {
+pub(crate) fn plan(conn: &Connection, name: &str, args: &str) -> Result<(Op, CardItem), String> {
     let item = |op: &str, memo_id: Option<i64>, title: &str, changes: Vec<Change>| CardItem {
         op: op.into(),
         memo_id,
@@ -791,11 +799,14 @@ fn apply_patch(conn: &Connection, m: &mut MemoInput, p: &Patch) -> Result<(), St
     if let Some(v) = &p.tags {
         m.tags = v.clone();
     }
+    if let Some(v) = &p.local_note {
+        m.local_note = Some(v.clone());
+    }
     Ok(())
 }
 
 /// 先校验所有条目未被改过，再在一个事务里依次执行；任何一步失败整卡回滚
-fn execute(conn: &Connection, ops: &[Op]) -> Result<Vec<String>, String> {
+pub(crate) fn execute(conn: &Connection, ops: &[Op]) -> Result<Vec<String>, String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     for op in ops {
         match op {

@@ -4,6 +4,7 @@ mod claude;
 mod commands;
 mod db;
 mod feishu;
+pub mod mcp;
 #[cfg(test)]
 mod mock;
 mod prefill;
@@ -14,10 +15,9 @@ mod zentao;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rusqlite::Connection;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
 fn show_main(app: &AppHandle) {
@@ -110,6 +110,29 @@ fn start_due_notifier(app: AppHandle) {
     });
 }
 
+/// §17：MCP 进程（`workmemo.exe --mcp`）写库后 GUI 自动刷新：每 2 秒看一次 `PRAGMA data_version`
+/// （只在其他连接提交后变化，GUI 自己的写入不触发），变了就发 memos-changed，列表、计数与清单随之刷新
+fn start_change_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let version = |app: &AppHandle| {
+            let db = app.state::<commands::Db>();
+            let conn = db.lock().ok()?;
+            db::data_version(&conn).ok()
+        };
+        let mut last = version(&app);
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let v = version(&app);
+            if v.is_some() && last.is_some() && v != last {
+                let _ = app.emit("memos-changed", ());
+            }
+            if v.is_some() {
+                last = v;
+            }
+        }
+    });
+}
+
 /// 开发版（debug）不检查更新：前端据此禁用“检查更新”
 #[tauri::command]
 fn is_debug() -> bool {
@@ -128,13 +151,13 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let conn = Connection::open(dir.join("workmemo.db"))?;
-            db::init(&conn)?;
+            let conn = db::open(&dir.join("workmemo.db"))?;
             app.manage::<commands::Db>(Mutex::new(conn));
             app.manage::<agent::Agent>(Mutex::default());
             app.manage(sync::PendingPlan::default());
             setup_tray(app)?;
             start_due_notifier(app.handle().clone());
+            start_change_watcher(app.handle().clone());
             Ok(())
         })
         // 关闭窗口 = 隐藏到托盘；退出走托盘菜单
@@ -183,6 +206,9 @@ pub fn run() {
             prefill::ai_prefill_finish,
             push::zentao_push_options,
             push::zentao_push,
+            mcp::mcp_status,
+            mcp::mcp_register,
+            mcp::mcp_unregister,
             is_debug,
         ])
         .run(tauri::generate_context!())

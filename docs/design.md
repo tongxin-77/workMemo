@@ -371,7 +371,7 @@ workMemo/
 
 | Command | 参数 | 说明 |
 | --- | --- | --- |
-| `list_memos` | `query: { type?, status?: [], tag?, source?, project_id?, person_id?, has_questions?, due_from?, due_to?, created_from?, created_to?, keyword?, page = 1, page_size = 20 }` | 查询列表，返回 `{ list, total }`；`page_size = 0` 表示不分页、返回全部匹配条目（时间线/看板使用）；3.5 起每条带只读 `project_name`、`project_active`（停用项目小标变灰用）、`person_name`、`ai_questions`（无问题时为 `[]`），`source` 匹配渠道或提出人姓名，`project_id` / `person_id` 传 `0` 表示“无项目 / 无提出人”，`has_questions = true` 即“待确认” |
+| `list_memos` | `query: { type?, status?: [], tag?, source?, project_id?, person_id?, has_questions?, due_from?, due_to?, created_from?, created_to?, completed_from?, completed_to?, keyword?, page = 1, page_size = 20 }`（§17 新增完成日期范围，按 `completed_at`） | 查询列表，返回 `{ list, total }`；`page_size = 0` 表示不分页、返回全部匹配条目（时间线/看板使用）；3.5 起每条带只读 `project_name`、`project_active`（停用项目小标变灰用）、`person_name`、`ai_questions`（无问题时为 `[]`），`source` 匹配渠道或提出人姓名，`project_id` / `person_id` 传 `0` 表示“无项目 / 无提出人”，`has_questions = true` 即“待确认” |
 | `get_memo` | `id` | 查询单条 |
 | `create_memo` | `memo`（不含 id、时间字段；3.5 起 `source_person` 换成 `project_id?`、`person_id?`） | 新建，返回完整对象 |
 | `update_memo` | `id, memo, consumed_hours?, finish_comment?` | 整体更新，返回更新后对象；3.5 起顺带删除值已改变字段的 AI 问题；第 5 步起同步条目的远端字段保持原值，改为已完成时同样回写（禅道任务带工时） |
@@ -409,6 +409,9 @@ workMemo/
 | `open_work_dir` | `id` | §15，`explorer.exe <工作目录>` 打开资源管理器 |
 | `zentao_push_options` | `id` | §16，推送弹窗的选项：`{ projects: [{ id, name, executions: [{ id, name, status, begin, end }], error }], project_id, execution_id, account, types: [{ value, label }] }`；只列设置中所选项目下未关闭的执行（最近开始的在前），单个项目取执行失败时该项带 `error`、其他照常；`project_id` / `execution_id` 为预选（条目项目名与所选禅道项目同名时取其最近的未关闭执行，否则 null）；禅道条目、禅道未启用或未选项目时报错 |
 | `zentao_push` | `id, input: { project_id, execution_id, name, desc, deadline, pri, type, estimate? }` | §16，在禅道建任务并把条目转为禅道任务，返回更新后条目；创建失败时本地不变、报禅道原始错误；进行中的随即「开始」，失败只记 ⚠；已完成的返回时 `pending_writeback = {}`、`sync_error` 为“回写失败：尚未填写本次消耗工时”，由前端接着弹完成工时窗 |
+| `mcp_status` | 无 | §17，`claude mcp get workmemo`（无窗口，60 秒超时）：`{ claude_path, registered, scope, health, command, args, exe, matches, debug, config_json, error }`，`matches` = 注册的命令就是当前程序且带 `--mcp` |
+| `mcp_register` | 无 | §17，已注册则先 `claude mcp remove workmemo`，再 `claude mcp add --scope user workmemo -- <当前程序> --mcp`（逐个参数，不拼 shell 字符串）；返回新状态，失败报 claude 的输出 |
+| `mcp_unregister` | 无 | §17，`claude mcp remove workmemo`，返回新状态 |
 | `ai_prefill_finish` | `id` | §15，完成禅道任务弹窗的预填 `{ hours, basis, comment, source: "ai" \| "rule" \| "zentao" \| "none", commits, ai_error }`；从不因 AI / git / 禅道失败而报错，只回退 |
 
 ## 10. 页面设计
@@ -571,6 +574,8 @@ workMemo/
 └──────────────────────────────────────────────┘
 ```
 
+§17 在“Claude 会话”与“关于”之间加“MCP”分组（即时生效，不经过底部保存）：打开抽屉时后台 `mcp_status`（期间显示“检测中…”）；`Claude Code：未注册 / 已注册（✔ Connected）/ 已注册，但指向另一个程序 / 未检测到 Claude Code`，已注册时显示注册的程序，与当前程序不同时另显示当前程序；按钮 [复制配置]（JSON 片段 `{ mcpServers: { workmemo: { command, args: ["--mcp"] } } }`，给其他客户端）、[取消注册]（二次确认）、[注册到 Claude Code] / [改为当前程序]、[重新检测]；开发版提示“注册会指向 target\debug\workmemo.exe，装正式版后请在正式版里重新注册”。
+
 §15 在“关于”上方加只读的“Claude 会话”分组：`Claude Code：已安装 v2.1.348 / 未检测到`、`Tether：v0.8.1（不支持一键打开，需 ≥0.8.2）/ v0.8.2（支持一键打开）/ 未安装`、`打开方式：Tether / Windows Terminal / …`，带 [重新检测]。
 
 ## 11. 开发计划
@@ -585,6 +590,7 @@ workMemo/
 | 4. 打包 | `npm run tauri build` 产出 NSIS 安装包（`bundle.targets` 已改为 `["nsis"]`），编写 README；检查更新与本机发版流程见第 14 节（代码与 `scripts/`、发版 skill 已就绪，**尚未打包、未发版**，待生成签名密钥） | 产出 `.exe` 安装包（约 5–10 MB）；本机安装后能启动并走通步骤 1~3.6；卸载重装后原数据仍在；有私钥时 `npm run tauri build` 额外产出 `.sig`；按第 14 节发布 `v0.1.1` 后 release 含安装包、`.sig`、`latest.json`，装着 0.1.0 的机器启动后弹出更新并能装上 |
 | 5. 飞书/禅道同步 | 依次：迁移脚本 → 设置页与两个“测试连接” → 禅道拉取 → 飞书拉取 → 完成回写 → 同步预览与确认；设计见第 13 节 | 旧库升级后原数据完好、`user_version = 2`；两个“测试连接”成功；设置里点“从禅道获取项目”列出未关闭项目（勾“含已关闭”后含已关闭的），可搜索、多选，保存后所选项目出现在项目清单（停用的被重新启用），取消勾选后清单不变；未选项目时点“同步”提示“请先在设置中选择禅道项目”、不拉取禅道；同步的禅道任务/Bug 只来自所选项目且带上该项目（无项目或其他项目的 Bug 不出现）；取消勾选某项目后，其已同步条目不再更新、不进预览、不被标“来源已移除”，本地完成仍回写禅道；点“同步”后所选项目中禅道指派给我且未关闭的任务/Bug、飞书负责人是我的记录各出现一次，再点一次不重复；远端改标题/截止后再同步本地随之更新；远端关闭后本地变已完成；远端改派他人后本地显示 ⚠ 来源已移除；本地完成禅道任务（填 1 小时）、Bug、飞书记录后，远端分别变为已完成/已解决/完成值；断网时完成 → 本地仍已完成且显示 ⚠，恢复网络再同步后回写成功、⚠ 消失；启动应用与放置不动都不会自动同步；点“同步”无变化时提示“已是最新”、不弹窗，有变化时弹出预览（新增/更新/完成/来源已移除分组、默认全选、新增显示 AI 判定的类型与项目“新建”标记），点“取消”本地不变，取消勾选部分条目后确认只写入勾选的、其余下次同步再出现，预览开着时在列表改了某条则确认后该条被跳过并提示“已跳过 1 条：本地已修改”；前端任何接口返回中都看不到 app_secret/密码明文 |
 | 16. 推送本地任务到禅道 | 依次：创建/开始接口核实（文档 + SDK + 用户示例，只读 GET 核对执行形状）→ `zentao_push_options` / `zentao_push` 与本地转换 → 飞书“已转出”标记 → 推送弹窗与行/卡片菜单、编辑弹窗入口；设计见第 16 节；数据库结构不变（`user_version` 仍为 3） | 本地条目点“同步到禅道…”：弹窗只列所选项目下未关闭的执行，条目项目与禅道项目同名时预选其最近的执行，标题/内容/截止/优先级已带入、类型为开发、指派给我；确认后禅道中出现该任务（指派给我、优先级与截止正确），本地条目显示“禅道”小标、项目为该禅道项目，标题/内容/截止变只读，标签/本地备注/工作目录/Claude 会话不变；本地进行中的推送后禅道任务为进行中；已完成的推送后立即弹完成工时窗（AI 预填），确认后禅道任务已完成，取消则显示 ⚠ 可点补填；断网或禅道拒绝创建时提示原始错误、本地不变；飞书条目推送后再点“同步”，该飞书记录不进预览、不新建条目，飞书上该记录不变；禅道条目没有“同步到禅道” |
+| 17. MCP 服务 | 依次：`db::open`（WAL + busy_timeout）与 GUI 的 data_version 轮询 → `--mcp` stdio 服务与 JSON-RPC → 工具与两步确认 → 设置抽屉注册 → 文档；设计见第 17 节；数据库结构不变（`user_version` 仍为 3） | `workmemo.exe --mcp` 以管道启动后 initialize / tools/list 正常、stdout 只有 JSON-RPC、窗口不必开着；`tools/list` 含 17.2 全部工具且 schema 合法；各工具正常路径可用，同步条目的标题/内容/截止改不了；删除、清单删除、同步写入、推送禅道、会回写的完成、回写重试第一次只返回预览与令牌，带令牌再调才执行，过期 / 重用 / 参数不同 / 预览后数据变了均被拒绝且不执行；任何输出中都没有 API Key、App Secret、禅道密码明文；GUI 开着时用 Claude Code 新建/修改备忘，约 2 秒内列表自动刷新、两边都不报“database is locked”；设置里一键注册后 `claude mcp get workmemo` 显示已连接，取消注册后消失 |
 | 15. Claude 会话联动 + AI 预填工时 | 依次：2→3 迁移（先在真实库备份的副本上验证）→ 会话扫描与检测 → 打开命令构造（可单测）→ 弹窗下拉与新开会话 → 行/卡片快捷入口 → 设置检测状态 → 完成弹窗预填（git → 规则估算 → AI → 回退）与完成说明回写；设计见第 15 节 | 旧库启动后 `user_version = 3`、原数据逐字段不变；编辑弹窗的 Claude 下拉默认只列任务目录下的会话、按最后活动排序，切“全部”列出全部，选中后任务目录变为该会话 cwd；[打开] 在 Tether（≥0.8.2）或 Windows Terminal 中 `claude --resume` 打开该会话、工作目录正确；删掉会话文件后点打开提示“会话已不存在（可能已被清理）”并可新开；[新开会话] 可选最近目录或浏览，初始提示可改可清空，启动后任务立即记下会话 id 与目录，在 Claude 中看到以任务标题命名的会话；未装 Claude 时入口隐藏、弹窗显示提示；设置显示 Claude / Tether 版本与是否支持一键打开；完成一个有目录的禅道任务：弹窗先显示“AI 预填中…”，随后填入工时、“依据：…”与完成说明，改过的字段不被覆盖，确认后禅道任务备注为该说明（留空时为“由 workMemo 标记完成”）；断开 AI 或目录不是 git 仓库时弹窗照常可用，依据显示“规则估算/禅道剩余，未经 AI”；任何情况下不确认就不回写 |
 
 ## 12. 待确认问题
@@ -610,6 +616,8 @@ workMemo/
 2026-12-16 新增（§15 Claude 会话联动与 AI 预填工时，用户已定）：一个任务关联一个 Claude 会话（可换），编辑弹窗与行/卡片快捷入口；下拉默认按任务目录过滤、可切“全部”，选中即关联、任务目录改为会话 cwd；未关联时“新开会话”由用户选目录（最近的 Claude 目录 + 浏览，默认任务目录），初始提示 = 标题 + 内容、确认前可改可清空，会话 id 与目录立即存到任务上；会话文件不在时提示“会话已不存在（可能已被清理）”并可新开；未装 Claude 隐藏入口；设置只读显示 Claude / Tether 检测状态。打开方式：Tether ≥ 0.8.2 用其 `--new` CLI，否则 Windows Terminal → pwsh → powershell → 新控制台。完成禅道任务时 AI 预填工时与完成说明（只预填，确认后才提交），提交匹配先任务号后时间窗口，规则估算的 2 小时 / 0.5 小时暂为代码常量、不进设置。**本地重新打开任务不会在禅道中重新激活**（维持 13.4 只回写“完成”的规则）。
 
 2026-12-17 新增（§16 推送本地任务到禅道，用户已定）：逐条手动推送（编辑弹窗与行/卡片菜单“同步到禅道…”），只对非禅道条目、禅道已配置且选了项目时提供；弹窗选 项目 → 执行（只列所选项目下未关闭的执行，项目同名时自动预选最近的执行），任务名/描述/截止/优先级由条目带入可改，指派给我，类型默认“开发”，预计工时可选；建好后条目**转为禅道同步条目**（之后按 13.3 以禅道为准、完成自动回写），进行中的同时在禅道中「开始」，已完成的接着走完成工时流程；**飞书任务也能推；推后飞书记录不再同步到该条目**（也不会被重新新建），不回写飞书，飞书记录保持原样。数据库结构不变：已转出的飞书记录存 setting `feishu_transferred`。
+
+2026-12-17 新增（§17 MCP，用户已定）：同一个程序 `workmemo.exe --mcp` 作为 stdio MCP 服务（不需要开着窗口）；开放全部业务功能、不含应用内 AI（补全、整理、生成总结、AI 查询、AI 预填工时、Agent；调用方本身就是大模型）；删除、同步写入、推送禅道、会回写飞书/禅道的完成等用两步确认（预览 + 一次性令牌）；在设置里一键注册到 Claude Code。实现时决定：手写最小 JSON-RPC（不引入 rmcp），GUI 每 2 秒查 `PRAGMA data_version` 刷新，MCP 的同步预览不调 AI 判定类型、不自动重试待回写（回写改由 `writeback_retry` 单独确认）。
 
 3.5 / 3.6 待确认（当前按括号内默认处理）：
 
@@ -806,3 +814,61 @@ workMemo/
 - 「开始」只按文档字段发送；`left` 默认 1 小时是为避免禅道把剩余 0 的任务直接完成，与用户实际剩余可能不符（禅道中可改）。
 - “最近的执行”按开始日期倒序，可能预选到尚未开始（`wait`）的下一迭代；弹窗中可改。
 
+## 17. MCP：让大模型调用 workMemo
+
+> 2026-12-17 用户已定（见第 12 节）。代码：`src-tauri/src/mcp.rs`（协议、工具、两步确认、注册命令）、`mcp/tests.rs`；`db.rs`（`open`、`data_version`）、`lib.rs`（data_version 轮询）、`main.rs`（`--mcp` 分支）；前端 `Settings.vue` 的“MCP”分组。数据库结构不变（`user_version` 仍为 3）。
+
+### 17.1 运行方式与协议
+
+- `workmemo.exe --mcp`：`main` 在建 Tauri 应用之前判断参数，直接进入 stdio 服务（无窗口、无托盘、不检查更新，也不需要 GUI 开着）。一行一条 JSON-RPC 2.0 消息；**stdout 只写 JSON-RPC 响应**，日志写 stderr。正式版是 `windows_subsystem = "windows"`：客户端以管道启动时句柄照常继承（已用 GUI 子系统的小程序 + 管道实测），在控制台手动运行则看不到输出（不做 AttachConsole）。
+- 手写最小实现，未引入 `rmcp`：工具 schema 与 Agent 一样手写 JSON，测试直接在进程内调 `handle`，也不增加依赖。
+- 协议版本（2026-12-17 对照 modelcontextprotocol.io 规范 2026-07-28 / 2025-11-25）：旧握手 `initialize` 按客户端请求协商 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05（其他取 2025-11-25）；新版 2026-07-28：`server/discover` 返回 `supportedVersions`，请求在 `_meta` 中带 `io.modelcontextprotocol/protocolVersion` 与 `clientCapabilities`（缺后者 → -32602，未知版本 → -32022 并列出支持的版本），结果带 `resultType: "complete"`，`tools/list` 另带 `ttlMs` / `cacheScope`。另支持 `ping`；通知不回复；未知方法 -32601，未知工具 -32602；参数校验失败、业务错误以 `isError: true` 的工具结果返回，便于模型自行修正。
+- 数据库：与 GUI 相同的文件 `%APPDATA%\com.workmemo.app\workmemo.db`（Tauri 的 app_data_dir，identifier 取自 `tauri.conf.json`，单测核对），第一次调用工具时才打开，迁移同 GUI（`db::open` → `db::init`）。
+
+### 17.2 工具
+
+全部是现有函数的薄封装（新建/修改复用 Agent 的 `plan` / `execute`：枚举日期校验、项目/人员按名称解析、13.3 远端字段只读、字段“前 → 后”）。不含应用内 AI：`sync_preview` 不调 AI 判定类型（新增一律 task），总结与估工时由调用方自己完成。确认列：✓ = 两步确认，条件 = 会回写远端时才确认。
+
+| 工具 | 确认 | 说明 |
+| --- | --- | --- |
+| `memo_list` | | 第 9 节 `list_memos` 的全部条件（类型、状态、标签、来源、项目/提出人名称或 id、待确认、关键字、截止/创建/完成日期范围）+ 分页（默认 50，≤ 200），返回精简行 |
+| `memo_get` | | 全部字段 + `read_only_fields`（同步条目的标题/内容/截止，项目取自远端时含项目） |
+| `memo_create` | | 新建本地条目（只有 title 必填；新项目/人员名称加入清单） |
+| `memo_update` | 条件 | 部分更新（含本地备注）；同步条目远端字段拒绝修改；同步条目改为已完成 → 确认后回写，禅道任务须带 `consumed_hours`，可带 `finish_comment` |
+| `memo_set_status` | 条件 | 改状态；同步条目改为已完成、或已完成待回写时再次设为 done（重试） → 确认后回写（13.4） |
+| `memo_delete` | ✓ | 物理删除；同步条目只删本地（远端仍指派给我时下次同步会再新增） |
+| `memo_list_tags` / `work_dir_list` | | 已用标签 / 用过的工作目录 |
+| `question_list` / `question_answer` / `question_dismiss` | | A5 待确认问题：列出、回答（新名称加入清单）、忽略 |
+| `dict_list` / `dict_add` / `dict_update` | | 清单：列出（含引用数）、新增（同名停用项重新启用）、改名/改别名/停用/启用（重名拒绝） |
+| `dict_delete` | ✓ | 仅引用数为 0 的可删，否则提示只能停用 |
+| `summary_data` | | 日报/周报素材：`completed_at` 在 [from, to] 内的与当前进行中的条目（结构化，内容截 500 字） |
+| `sync_preview` | | 拉取飞书/禅道并对比，返回预览与 `preview_id`，不写库；**不重试待回写** |
+| `sync_apply` | ✓ | 写入预览中选中的条目（`sync_apply` 原逻辑：一个事务、本地改过的跳过） |
+| `writeback_list` | | 待回写条目与失败原因 |
+| `writeback_retry` | ✓ | 重试回写（可指定 ids） |
+| `zentao_projects` | | 设置中所选的禅道项目与账号（本机数据） |
+| `zentao_push_options` | | §16 推送选项（只读 GET 禅道） |
+| `zentao_push` | ✓ | §16 推送：name/desc/deadline/pri/type 缺省取条目值，预览含将创建的任务与本地变化 |
+| `work_dir_set` | | 设置/清除工作目录（须存在的绝对路径；不打开资源管理器） |
+| `claude_list_sessions` | | 本机 Claude 会话（id、标题、cwd、最后活动），可按目录过滤 |
+| `claude_link_session` / `claude_unlink_session` | | 关联 / 取消关联会话。**MCP 不启动任何终端或会话**，打开只能在 GUI 中进行（工具描述中写明） |
+| `memo_git_commits` | | 工时估算材料：工作目录中“我的”提交、规则估算（15.3，不调 AI）、禅道工时（只读 GET） |
+| `settings_get` | | 只读设置，密钥为既有掩码 |
+
+### 17.3 两步确认
+
+- 统一设计：同一个工具调两次。第一次（不带 `confirm_token`）只计算并返回 `{ confirmation_required, executed: false, confirm_token, expires_in_seconds: 300, preview, next_step }`，什么都不执行；`preview` 写明将发生什么（条目摘要、字段“前 → 后”、将写入飞书/禅道的内容如“任务 #301「完成」，本次消耗 2.5 小时，备注 …”）。工具描述与服务器 instructions 要求模型先把预览给用户看、得到同意后再用**完全相同的参数**加上令牌调用一次。
+- 令牌：随机 UUID，只存本 MCP 进程内存，5 分钟有效，一次性（无论第二步校验成败，用过即作废），绑定工具名 + 规范化参数（对象键排序、去掉 `confirm_token`）+ 指纹。第二步重新计算预览，指纹 = 预览 + 所依据的完整数据（整条备忘 / 清单项 / 待回写列表）；`updated_at` 只精确到秒，故用完整数据比较，同一秒内的修改也能发现。不符即拒绝：无效/已用、已过期、属于别的工具、参数不同、预览后数据已变化，均提示“不带 confirm_token 重新调用获取新的预览”，且不执行。
+- 适用：删除备忘、删除清单项、同步写入、推送到禅道、会回写的完成（含重试）、回写重试。其余本机写入（新建、普通修改、清单增改、回答问题、工作目录、会话关联）直接执行。
+
+### 17.4 与 GUI 并发、刷新
+
+- 两个进程各一个连接：`db::open` 设 `busy_timeout = 5 秒`（写写排队）并切到 WAL（读写互不阻塞；切换需独占，被占用时保持原模式继续、只写日志）。GUI 启动时同样走 `db::open`。
+- GUI 刷新：后台线程每 2 秒查一次 `PRAGMA data_version`（只在**其他连接**提交后变化，GUI 自己的写入不触发），变了就发既有的 `memos-changed` 事件，列表、计数与清单随之刷新。比监视文件简单（WAL 下主文件不一定马上变化）。
+- 内存状态各自独立：同步预览、Agent 会话只在各自进程中；GUI 的同步预览确认时若条目已被 MCP 改过，按 13.1 的指纹规则跳过。
+
+### 17.5 注册与安全
+
+- 设置 → MCP（10.4）：`mcp_status` 调 `claude mcp get workmemo`（会顺带做健康检查，即启动一次 `--mcp`），`mcp_register` 调 `claude mcp add --scope user workmemo -- <当前程序> --mcp`（参数已对照本机 `claude mcp add --help` 核实；已注册则先 `claude mcp remove workmemo`），`mcp_unregister` 调 `claude mcp remove workmemo`。claude.exe 按 15.2 的检测方式查找；`std::process::Command` 逐个参数、无窗口。开发版注册的是 `target\debug\workmemo.exe`，界面提示改用正式版重新注册。
+- 安全：任何工具都不返回密钥（`settings_get` 只给既有掩码，单测扫描全部工具输出确认没有 API Key / App Secret / 禅道密码）；AI 不接触 SQL，参数一律按 schema 校验后走现有函数的参数化查询；远端写入只发生在两步确认之后；不启动终端、不打开资源管理器。
+- 未核实 / 风险：Claude Code 尚未实际验证 2026-07-28 新版协议路径（当前客户端走 initialize）；`claude mcp get` 的输出格式（`Command:` / `Args:` 行）按本机 2.1.351 的输出解析，日后版本变化时状态可能显示不全（注册本身不受影响）；同一时刻 GUI 与 MCP 各自的“同一时刻只跑一个同步”锁互不知晓，同时同步时靠指纹跳过保证不写错。

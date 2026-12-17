@@ -63,8 +63,7 @@ pub struct PushInput {
     pub estimate: Option<f64>,
 }
 
-/// 本地优先级 → 禅道 pri：高 2 / 中 3 / 低 4（前端弹窗同样映射，见 utils/push.ts）
-#[cfg(test)]
+/// 本地优先级 → 禅道 pri：高 2 / 中 3 / 低 4（前端弹窗同样映射，见 utils/push.ts；§17 MCP 推送的默认值）
 pub fn pri_of(priority: &str) -> i64 {
     match priority {
         "high" => 2,
@@ -92,7 +91,7 @@ pub fn preselect(memo_project: Option<&str>, projects: &[PushProject]) -> (Optio
 }
 
 /// 设置中禅道已启用、配置完整且选了项目
-fn config(conn: &Connection) -> Result<ZentaoCfg, String> {
+pub(crate) fn config(conn: &Connection) -> Result<ZentaoCfg, String> {
     let cfg = sync::zentao_config(conn, true)?.ok_or("禅道未启用，请先在设置中配置")?;
     if cfg.projects.is_empty() {
         return Err(ZT_NO_PROJECT.into());
@@ -101,7 +100,7 @@ fn config(conn: &Connection) -> Result<ZentaoCfg, String> {
 }
 
 /// 校验弹窗字段，返回 (任务草稿, 所选禅道项目名)
-fn validate(input: &PushInput, cfg: &ZentaoCfg) -> Result<(TaskDraft, String), String> {
+pub(crate) fn validate(input: &PushInput, cfg: &ZentaoCfg) -> Result<(TaskDraft, String), String> {
     let project = cfg.projects.iter().find(|p| p.id == input.project_id).ok_or("请选择设置中已选的禅道项目")?;
     if input.execution_id <= 0 {
         return Err("请选择执行".into());

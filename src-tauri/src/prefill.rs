@@ -243,6 +243,13 @@ fn num(v: &Value) -> Option<f64> {
 /// 打开完成弹窗时调用：返回预填值（从不因 AI / git / 禅道失败而报错，只回退）
 #[tauri::command]
 pub async fn ai_prefill_finish(db: State<'_, Db>, id: i64) -> Result<Prefill, String> {
+    let (m, cfg, zt, commits) = gather(&db, id).await?;
+    Ok(compute(cfg.as_ref(), (&m.title, &m.content, &m.local_note), &zt, commits).await)
+}
+
+/// 预填的材料：条目、AI 配置、禅道工时（禅道任务时只读 GET，失败忽略）、我的提交（有工作目录时）。
+/// §17 MCP 的 memo_git_commits 也用它（不调 AI）
+pub async fn gather(db: &Db, id: i64) -> Result<(db::Memo, Option<AiConfig>, ZtHours, Option<(Vec<Commit>, Matched)>), String> {
     let (m, cfg, zcfg, offset) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let offset: i64 = conn
@@ -262,7 +269,7 @@ pub async fn ai_prefill_finish(db: State<'_, Db>, id: i64) -> Result<Prefill, St
     let since = started.unwrap_or_else(|| m.created_at.replace('T', " "));
     let (dir, ext2) = (m.work_dir.clone(), ext.clone());
     let commits = tauri::async_runtime::spawn_blocking(move || memo_commits(dir.as_deref(), ext2.as_deref(), &since)).await.ok().flatten();
-    Ok(compute(cfg.as_ref(), (&m.title, &m.content, &m.local_note), &zt, commits).await)
+    Ok((m, cfg, zt, commits))
 }
 
 /// 条目的提交：只看工作目录 `memo.work_dir`（有没有关联 Claude 会话都一样）；没有目录 → None

@@ -213,6 +213,15 @@ pub struct Plan {
 #[derive(Debug, Default)]
 pub struct PendingPlan(Mutex<Option<Plan>>);
 
+impl PendingPlan {
+    /// §17 MCP 确认前的预览：最近一次预览中的这些条目（只读）；preview_id 不是最近一次预览 → 报错
+    pub fn items(&self, preview_id: &str, selected: &[i64]) -> Result<Vec<PlanItem>, String> {
+        let g = self.0.lock().map_err(|e| e.to_string())?;
+        let plan = g.as_ref().filter(|p| p.id == preview_id).ok_or(STALE)?;
+        Ok(plan.items.iter().filter(|p| selected.contains(&p.item.id)).map(|p| p.item.clone()).collect())
+    }
+}
+
 pub const STALE: &str = "同步预览已过期，请重新点“同步”";
 
 /// sync_preview 返回值
@@ -530,6 +539,13 @@ fn apply_item(conn: &Connection, p: &Planned, r: &mut SyncResult) -> Result<bool
     Ok(true)
 }
 
+pub fn check_hours(hours: f64) -> Result<(), String> {
+    if !hours.is_finite() || !(0.0..=1000.0).contains(&hours) {
+        return Err("工时需为 0~1000 之间的数字".into());
+    }
+    Ok(())
+}
+
 /// 禅道任务“本次消耗工时”写入待回写动作（仅在已排队时）
 pub fn set_consumed(conn: &Connection, id: i64, hours: f64) -> Result<(), String> {
     set_finish(conn, id, hours, None)
@@ -537,9 +553,7 @@ pub fn set_consumed(conn: &Connection, id: i64, hours: f64) -> Result<(), String
 
 /// §15：同上，另带“完成说明”（非空时作为 finish 的 comment，替换固定的“由 workMemo 标记完成”）
 pub fn set_finish(conn: &Connection, id: i64, hours: f64, comment: Option<&str>) -> Result<(), String> {
-    if !hours.is_finite() || !(0.0..=1000.0).contains(&hours) {
-        return Err("工时需为 0~1000 之间的数字".into());
-    }
+    check_hours(hours)?;
     let mut action = serde_json::json!({"consumed": hours});
     if let Some(c) = comment.map(str::trim).filter(|c| !c.is_empty()) {
         action["comment"] = c.chars().take(2000).collect::<String>().into();
@@ -602,6 +616,15 @@ pub async fn flush(db: &Db, remotes: &Remotes, id: i64) -> Result<(), String> {
     res
 }
 
+/// 待回写的条目 id（已完成的同步条目）；only：只取某一来源，None = 全部
+pub fn pending_ids(conn: &Connection, only: Option<&str>) -> Result<Vec<i64>, String> {
+    let mut st = conn
+        .prepare("SELECT id, source FROM memo WHERE pending_writeback IS NOT NULL AND status = 'done' AND source <> 'local' ORDER BY id")
+        .map_err(|e| e.to_string())?;
+    let rows = st.query_map([], |x| Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    Ok(rows.filter_map(Result::ok).filter(|(_, s)| only.is_none_or(|o| o == s)).map(|(id, _)| id).collect())
+}
+
 /// 依次回写多条（同一表的写请求串行，避免飞书写冲突 1254291）；返回失败条数
 pub async fn flush_all(db: &Db, remotes: &Remotes, ids: &[i64]) -> usize {
     let mut failed = 0;
@@ -634,20 +657,25 @@ static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 点“同步”：先重试待回写（直接写库，结果在返回值中）→ 拉取飞书、禅道 → 与本地对比 → 新增条目由 AI 一次批量判定类型（Q12）。
 /// 拉取结果不写库，计划存入 store 等待确认；only：只同步某一来源（"feishu" / "zentao"），None = 全部
 pub async fn preview(db: &Db, store: &PendingPlan, remotes: &Remotes, config_errors: Vec<String>, only: Option<&str>) -> Result<SyncPreview, String> {
+    preview_with(db, store, remotes, config_errors, only, true).await
+}
+
+/// 同上；retry = false 时不重试待回写（§17 MCP：回写是远端写入，须单独两步确认）
+pub async fn preview_with(
+    db: &Db,
+    store: &PendingPlan,
+    remotes: &Remotes,
+    config_errors: Vec<String>,
+    only: Option<&str>,
+    retry: bool,
+) -> Result<SyncPreview, String> {
     let _busy = Busy::acquire()?;
     let mut errors = config_errors;
     let wants = |s: &str| only.is_none_or(|o| o == s);
     let lock = || db.lock().map_err(|e| e.to_string());
 
     // 1. 先重试待回写
-    let pending: Vec<i64> = {
-        let conn = lock()?;
-        let mut st = conn
-            .prepare("SELECT id, source FROM memo WHERE pending_writeback IS NOT NULL AND status = 'done' AND source <> 'local' ORDER BY id")
-            .map_err(|e| e.to_string())?;
-        let rows = st.query_map([], |x| Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
-        rows.filter_map(Result::ok).filter(|(_, s)| wants(s)).map(|(id, _)| id).collect()
-    };
+    let pending: Vec<i64> = if retry { pending_ids(&*lock()?, only)? } else { Vec::new() };
     let failed = flush_all(db, remotes, &pending).await;
     if failed > 0 {
         errors.push(format!("{failed} 条回写仍失败，悬停 ⚠ 查看原因，下次同步再试"));

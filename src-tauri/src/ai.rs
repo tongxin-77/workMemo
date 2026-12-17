@@ -355,6 +355,8 @@ pub fn to_list_query(f: &QueryFilter) -> db::ListQuery {
         keyword: f.keyword.clone(),
         created_from: f.created_from.clone(),
         created_to: f.created_to.clone(),
+        completed_from: None,
+        completed_to: None,
         page: 1,
         page_size: 0,
     }

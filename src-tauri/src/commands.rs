@@ -29,7 +29,7 @@ pub fn create_memo(db: State<'_, Db>, memo: MemoInput) -> Result<Memo, String> {
 
 /// 第 5 步：本地改为已完成的同步条目随即回写（13.4）；禅道任务带本次消耗工时。
 /// 回写失败不回滚本地状态，结果体现在返回条目的 sync_error 上。§15：finish_comment 非空时作为禅道 finish 的备注
-async fn after_change(db: &Db, id: i64, consumed_hours: Option<f64>, finish_comment: Option<String>) -> Result<Memo, String> {
+pub(crate) async fn after_change(db: &Db, id: i64, consumed_hours: Option<f64>, finish_comment: Option<String>) -> Result<Memo, String> {
     let (queued, remotes) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let m = db::get_memo(&conn, id)?;

@@ -245,6 +245,11 @@ pub struct ListQuery {
     pub created_from: Option<String>,
     #[serde(default)]
     pub created_to: Option<String>,
+    /// §17：完成日期范围（YYYY-MM-DD，含两端，按 completed_at），供 MCP 查询“某段时间完成的”
+    #[serde(default)]
+    pub completed_from: Option<String>,
+    #[serde(default)]
+    pub completed_to: Option<String>,
     #[serde(default = "default_page")]
     pub page: i64,
     #[serde(default = "default_page_size")]
@@ -269,6 +274,24 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     migrate(conn)
+}
+
+/// §17：GUI 与 MCP 进程（`workmemo.exe --mcp`）共用同一个数据库文件：
+/// busy_timeout 让写写冲突排队等待（5 秒），WAL 让读写互不阻塞。切换 WAL 需要独占，
+/// 若另一进程正占用（如旧版 GUI 仍在运行）则保持原模式继续，只记日志（stderr）
+pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if let Err(e) = conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())) {
+        eprintln!("切换 WAL 失败，沿用原日志模式：{e}");
+    }
+    init(&conn)?;
+    Ok(conn)
+}
+
+/// §17：其他连接（MCP 进程）提交写入后，本连接读到的值会变化；本连接自己的写入不改变它
+pub fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
 }
 
 pub fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
@@ -401,6 +424,12 @@ fn where_clause(q: &ListQuery) -> Result<(String, Vec<Value>), String> {
     }
     if let Some(d) = opt(&q.created_to) {
         push("substr(m.created_at, 1, 10) <= {}", vec![d.into()], &mut conds);
+    }
+    if let Some(d) = opt(&q.completed_from) {
+        push("substr(m.completed_at, 1, 10) >= {}", vec![d.into()], &mut conds);
+    }
+    if let Some(d) = opt(&q.completed_to) {
+        push("substr(m.completed_at, 1, 10) <= {}", vec![d.into()], &mut conds);
     }
     if let Some(k) = opt(&q.keyword) {
         let p = like(k);

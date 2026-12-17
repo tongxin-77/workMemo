@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   aiTestConnection,
   feishuTestConnection,
   getSettings,
   loadDict,
+  mcpRegister,
+  mcpStatus,
+  mcpUnregister,
   saveSettings,
   VENDORS,
   zentaoListProjects,
   zentaoTestConnection,
   ZT_PROJECT_STATUS,
   type FeishuTable,
+  type McpStatus,
   type Settings,
   type ZentaoProject,
   type ZentaoProjectInfo,
@@ -83,6 +88,54 @@ function ztToggle(p: ZentaoProject) {
 
 const close = () => emit("update:modelValue", false);
 
+/** §17 MCP：是否已注册到 Claude Code（`claude mcp get` 会顺带做健康检查，较慢，打开抽屉时后台检测） */
+const mcp = reactive({ status: null as McpStatus | null, busy: false, msg: "", bad: false });
+async function loadMcp() {
+  mcp.status = null;
+  try {
+    mcp.status = await mcpStatus();
+  } catch (e) {
+    Object.assign(mcp, { msg: String(e), bad: true });
+  }
+}
+async function mcpChange(register: boolean) {
+  if (!register) {
+    try {
+      await ElMessageBox.confirm("取消后 Claude Code 将不能再读写 workMemo 的数据。", "取消注册 workMemo？", { confirmButtonText: "取消注册", cancelButtonText: "保留", type: "warning" });
+    } catch {
+      return;
+    }
+  }
+  Object.assign(mcp, { busy: true, msg: register ? "正在注册…" : "正在取消注册…", bad: false });
+  try {
+    mcp.status = await (register ? mcpRegister() : mcpUnregister());
+    mcp.msg = register ? "已注册，在 Claude Code 中新开会话即可使用" : "已取消注册";
+  } catch (e) {
+    Object.assign(mcp, { msg: String(e), bad: true });
+  } finally {
+    mcp.busy = false;
+  }
+}
+async function copyMcpConfig() {
+  if (!mcp.status) return;
+  try {
+    await writeText(mcp.status.config_json);
+    Object.assign(mcp, { msg: "已复制配置，粘贴到其他客户端的 MCP 设置中", bad: false });
+  } catch (e) {
+    Object.assign(mcp, { msg: String(e), bad: true });
+  }
+}
+/** 状态一行：已注册 / 已注册但指向别的程序 / 未注册 / 未检测到 Claude Code */
+const mcpLine = computed(() => {
+  const s = mcp.status;
+  if (!s) return { text: "检测中…", cls: "ing" };
+  if (!s.claude_path) return { text: "未检测到 Claude Code", cls: "bad" };
+  if (s.error) return { text: `检测失败：${s.error}`, cls: "bad" };
+  if (!s.registered) return { text: "未注册", cls: "" };
+  if (!s.matches) return { text: "已注册，但指向另一个程序", cls: "warn" };
+  return { text: s.health ? `已注册（${s.health}）` : "已注册", cls: "ok" };
+});
+
 /** 与已保存值比较的快照（不含 vendor） */
 const snapshot = () => {
   const { vendor: _v, ...rest } = form;
@@ -138,6 +191,8 @@ watch(
     ztList.value = null;
     ztQuery.value = "";
     loadDict().catch((e) => ElMessage.error(String(e)));
+    Object.assign(mcp, { msg: "", bad: false });
+    loadMcp();
     try {
       const s = await getSettings();
       fill(s);
@@ -418,6 +473,44 @@ const MAP: [keyof FeishuTable, string, string][] = [
             <p v-if="claude.status && !claude.status.claude_path" class="help">安装 Claude Code 后点“重新检测”；未安装时任务里不显示 Claude 入口。</p>
           </section>
 
+          <!-- §17 MCP：注册到 Claude Code（即时生效，不经过“保存”） -->
+          <section class="sec">
+            <div class="sec-h">
+              <h3>MCP</h3>
+              <span class="help">让 Claude Code 等大模型客户端读写备忘</span>
+              <button class="btn sm on-right" :disabled="mcp.busy || !mcp.status" @click="loadMcp">重新检测</button>
+            </div>
+            <dl class="det">
+              <dt>Claude Code</dt>
+              <dd :class="mcpLine.cls">{{ mcpLine.text }}</dd>
+              <template v-if="mcp.status?.registered">
+                <dt>注册的程序</dt>
+                <dd class="path" :title="`${mcp.status.command} ${mcp.status.args}`">{{ mcp.status.command }} {{ mcp.status.args }}</dd>
+              </template>
+              <template v-if="mcp.status && !mcp.status.matches">
+                <dt>当前程序</dt>
+                <dd class="path" :title="mcp.status.exe">{{ mcp.status.exe }} --mcp</dd>
+              </template>
+            </dl>
+            <p v-if="mcp.status?.debug" class="tip">开发版：注册会指向 target\debug\workmemo.exe，装正式版后请在正式版里重新注册。</p>
+            <div class="mcp-acts">
+              <span class="mcp-msg" :class="{ bad: mcp.bad }" role="status">{{ mcp.msg }}</span>
+              <button class="btn sm" :disabled="!mcp.status" @click="copyMcpConfig">复制配置</button>
+              <button v-if="mcp.status?.registered" class="btn sm" :disabled="mcp.busy" @click="mcpChange(false)">取消注册</button>
+              <button
+                v-if="mcp.status?.claude_path && !(mcp.status.registered && mcp.status.matches)"
+                class="btn sm primary"
+                :disabled="mcp.busy"
+                @click="mcpChange(true)"
+              >
+                {{ mcp.status.registered ? "改为当前程序" : "注册到 Claude Code" }}
+              </button>
+            </div>
+            <p class="help mcp-help">
+              注册后在 Claude Code 里直接说“列出我今天到期的事项”“把 #12 标成进行中”。删除、同步写入、推送禅道、会回写飞书/禅道的完成都要你在对话里再确认一次。“复制配置”给其他支持 MCP 的客户端使用。
+            </p>
+          </section>
+
           <!-- 关于与更新：即时生效，不经过“保存” -->
           <section class="sec">
             <div class="sec-h"><h3>关于</h3><span class="help">workMemo 备忘录</span></div>
@@ -522,5 +615,12 @@ footer .left { margin-right: auto; }
 .det dd.ok { color: var(--green); }
 .det dd.bad { color: var(--red); }
 .det dd.ing { color: var(--ink-3); }
+/* §17 MCP */
+.det dd.warn { color: var(--amber); }
+.det dd.path { font-size: 12.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-acts { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.mcp-msg { margin-right: auto; min-width: 0; font-size: 12.5px; color: var(--ink-2); overflow-wrap: anywhere; }
+.mcp-msg.bad { color: var(--red); }
+.mcp-help { margin-top: 10px; line-height: 1.6; }
 .ztp-warn { padding: 6px 10px; border-radius: var(--r-sm); background: var(--amber-bg); color: var(--amber); font-size: 12.5px; }
 </style>

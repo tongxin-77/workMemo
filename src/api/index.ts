@@ -418,6 +418,31 @@ export const claudeOpenSession = (id: number) => invoke<void>("claude_open_sessi
 export const claudeNewSession = (id: number, dir: string, prompt: string) => invoke<Memo>("claude_new_session", { id, dir, prompt });
 export const aiPrefillFinish = (id: number) => invoke<FinishPrefill>("ai_prefill_finish", { id });
 
+// ---- §17 MCP：注册到 Claude Code ----
+
+export interface McpStatus {
+  /** 未检测到 Claude Code 时为 null */
+  claude_path: string | null;
+  registered: boolean;
+  /** `claude mcp get workmemo` 的 Scope / Status / Command / Args */
+  scope: string;
+  health: string;
+  command: string;
+  args: string;
+  /** 当前程序路径（注册时使用） */
+  exe: string;
+  /** 已注册的命令就是当前程序 + --mcp */
+  matches: boolean;
+  debug: boolean;
+  /** 给其他客户端的配置片段 */
+  config_json: string;
+  error: string;
+}
+export const mcpStatus = () => invoke<McpStatus>("mcp_status");
+/** claude mcp add --scope user workmemo -- <当前程序> --mcp（已注册则先移除） */
+export const mcpRegister = () => invoke<McpStatus>("mcp_register");
+export const mcpUnregister = () => invoke<McpStatus>("mcp_unregister");
+
 // ---- Agent 对话（3.6，设计文档 5.3 / 第 9 节） ----
 
 export interface AgentChange {
