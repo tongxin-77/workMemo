@@ -225,15 +225,22 @@ export type SummaryKind = "daily" | "weekly";
 /** AI 是否已配置（全局共享，设置保存后刷新） */
 export const ai = reactive({ configured: false });
 
+/** §16：禅道已启用、配置完整且选了项目 = 可以“同步到禅道”（全局共享，设置读取/保存后刷新） */
+export const zentao = reactive({ ready: false });
+const zentaoReady = (s: Settings) =>
+  s.zentao_enabled && !!s.zentao_url && !!s.zentao_account && !!s.zentao_password && s.zentao_projects.length > 0;
+
 export const getSettings = async () => {
   const s = await invoke<Settings>("get_settings");
   ai.configured = s.ai_configured;
+  zentao.ready = zentaoReady(s);
   syncState.last = s.sync_last_at;
   return s;
 };
 export const saveSettings = async (settings: SettingsInput) => {
   const s = await invoke<Settings>("save_settings", { settings });
   ai.configured = s.ai_configured;
+  zentao.ready = zentaoReady(s);
   return s;
 };
 export const aiTestConnection = () => invoke<string>("ai_test_connection");
@@ -310,6 +317,50 @@ export const syncApply = (previewId: string, selectedIds: number[]) =>
     syncState.last = r.at;
     return r;
   });
+// ---- §16 推送到禅道（建禅道任务） ----
+
+export interface ZentaoExecution {
+  id: number;
+  name: string;
+  /** wait / doing / suspended（已关闭的不返回） */
+  status: string;
+  begin: string;
+  end: string;
+}
+export interface PushProject {
+  id: number;
+  name: string;
+  /** 未关闭的执行，最近开始的在前 */
+  executions: ZentaoExecution[];
+  /** 取执行失败（如无权访问） */
+  error: string | null;
+}
+export interface PushOptions {
+  projects: PushProject[];
+  /** 预选：条目项目与某个所选禅道项目同名时，取其最近的未关闭执行 */
+  project_id: number | null;
+  execution_id: number | null;
+  /** 指派给 = 设置中的禅道账号 */
+  account: string;
+  types: { value: string; label: string }[];
+}
+export interface PushInput {
+  project_id: number;
+  execution_id: number;
+  name: string;
+  desc: string;
+  deadline: string;
+  /** 禅道优先级：高 2 / 中 3 / 低 4 */
+  pri: number;
+  type: string;
+  estimate: number | null;
+}
+/** 已完成的条目推送后、还没填工时完成禅道任务 */
+export const WB_NO_HOURS = "回写失败：尚未填写本次消耗工时";
+export const zentaoPushOptions = (id: number) => invoke<PushOptions>("zentao_push_options", { id });
+/** 在禅道建任务并把条目转为禅道任务；失败时本地不变 */
+export const zentaoPush = (id: number, input: PushInput) => invoke<Memo>("zentao_push", { id, input });
+
 export const feishuTestConnection = () => invoke<string>("feishu_test_connection");
 export const zentaoTestConnection = () => invoke<string>("zentao_test_connection");
 /** 用已保存的禅道配置登录并取项目列表 */

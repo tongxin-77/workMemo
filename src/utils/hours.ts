@@ -1,7 +1,7 @@
 import { reactive } from "vue";
 import { ElMessage } from "element-plus";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { aiPrefillFinish, isZentaoTask, setMemoStatus, SOURCE_LABEL, WB_REJECTED, type Memo } from "../api";
+import { aiPrefillFinish, isZentaoTask, setMemoStatus, SOURCE_LABEL, WB_NO_HOURS, WB_REJECTED, type Memo } from "../api";
 
 /** 完成弹窗的结果：本次消耗工时与完成说明（空 = 用固定备注） */
 export interface Finish {
@@ -66,7 +66,8 @@ export function closeHours(f: Finish | null) {
  */
 export async function afterDone(m: Memo): Promise<Memo> {
   if (m.source === "local" || m.status !== "done") return m;
-  while (isZentaoTask(m) && m.sync_error.startsWith(WB_REJECTED)) {
+  // §16：推送时已完成、还没填工时（WB_NO_HOURS）与禅道拒绝同样补填重试
+  while (isZentaoTask(m) && (m.sync_error.startsWith(WB_REJECTED) || m.sync_error.startsWith(WB_NO_HOURS))) {
     const f = await askHours(m, m.sync_error);
     if (f == null) {
       ElMessage.warning("已在本地完成，禅道还未完成；点 ⚠ 可补填工时重试");

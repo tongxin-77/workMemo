@@ -8,6 +8,8 @@ import SummaryDialog from "../components/SummaryDialog.vue";
 import WindowCaps from "../components/WindowCaps.vue";
 import AgentPanel from "../components/AgentPanel.vue";
 import HoursDialog from "../components/HoursDialog.vue";
+import PushDialog from "../components/PushDialog.vue";
+import { pushAsk } from "../utils/pushState";
 import ClaudeNewDialog from "../components/ClaudeNewDialog.vue";
 import { claude, loadClaude } from "../utils/claudeState";
 import SyncPreviewDialog from "../components/SyncPreviewDialog.vue";
@@ -412,6 +414,14 @@ onMounted(() => {
 });
 // §15：关联 / 新开 Claude 会话后刷新列表
 watch(() => claude.changed, () => load());
+// §16：条目转为禅道任务后刷新列表与项目清单
+watch(
+  () => pushAsk.changed,
+  () => {
+    load();
+    loadDict().catch((e) => console.warn("list_dict", e));
+  },
+);
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
   unlistenChanged?.();
@@ -620,6 +630,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
     <SummaryDialog v-model="summary.open" v-model:kind="summary.kind" :auto="summary.auto" @settings="openSettings" />
     <Settings v-model="settingsOpen" @dict-changed="onDictChanged" />
     <HoursDialog />
+    <PushDialog />
     <ClaudeNewDialog />
     <SyncPreviewDialog :preview="preview" :busy="syncState.busy" @confirm="applySync" @cancel="cancelSync" />
     <UpdateDialog />

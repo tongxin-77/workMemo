@@ -11,6 +11,7 @@ import {
   listTags,
   updateMemo,
   isZentaoTask,
+  zentao,
   SOURCE_LABEL,
   NEXT_STATUS,
   PRIORITY_LABEL,
@@ -25,6 +26,8 @@ import SyncWarn from "./SyncWarn.vue";
 import ClaudeLink from "./ClaudeLink.vue";
 import WorkDirField from "./WorkDirField.vue";
 import { claude } from "../utils/claudeState";
+import { canPush } from "../utils/push";
+import { askPush } from "../utils/pushState";
 
 /** aiFrom：从“已识别 · 点此修改”打开时为快速录入的原句，用于提示并高亮 AI 填过的字段 */
 const props = defineProps<{ modelValue: boolean; memo: Memo | null; aiFrom?: string | null }>();
@@ -213,6 +216,14 @@ async function remove() {
   }
 }
 
+// §16：非禅道条目可推送到禅道（未保存的修改不会带过去，故先关闭本弹窗再打开推送弹窗）
+const pushable = computed(() => canPush(props.memo, zentao.ready));
+function push() {
+  const m = props.memo!;
+  close();
+  askPush(m);
+}
+
 const meta = computed(() => {
   const m = props.memo;
   if (!m) return "仅标题必填";
@@ -352,6 +363,7 @@ const meta = computed(() => {
         <footer>
           <span class="left">{{ meta }}</span>
           <button v-if="memo" class="btn danger" @click="remove">删除</button>
+          <button v-if="pushable" class="btn" title="在禅道中建任务，这条备忘随之转为禅道任务" @click="push">同步到禅道…</button>
           <button class="btn" @click="close">取消</button>
           <button class="btn primary" :disabled="saving" @click="save">保存</button>
         </footer>

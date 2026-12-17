@@ -7,6 +7,7 @@ import { srcBadge } from "../utils/sync";
 import { openExternal } from "../utils/hours";
 import SyncWarn from "./SyncWarn.vue";
 import ClaudeChip from "./ClaudeChip.vue";
+import MemoMenu from "./MemoMenu.vue";
 
 /** pending：AI 补全中的条目 id，显示为虚线卡片置于“待处理”列顶部 */
 const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[] }>();
@@ -91,6 +92,7 @@ function onDrop(st: MemoStatus) {
             <span v-if="whoText(m)" class="chip who">{{ whoText(m) }}</span>
             <AiQuestions :memo="m" @answered="emit('answered', $event)" />
             <ClaudeChip :memo="m" />
+            <MemoMenu :memo="m" />
             <span class="due" :class="dueBadge(m).cls" :title="dueBadge(m).tip">{{ dueBadge(m).text }}</span>
           </div>
           <div v-if="tagList(m).length" class="tags">

@@ -930,6 +930,8 @@ pub(crate) const KEY_ZT_ACCOUNT: &str = "zentao_account";
 pub(crate) const KEY_ZT_PASSWORD: &str = "zentao_password";
 /// 要同步的禅道项目（JSON 数组 [{id, name}]），2026-12-15 起只同步所选项目
 pub(crate) const KEY_ZT_PROJECTS: &str = "zentao_projects";
+/// §16：已推送到禅道的飞书记录（JSON 数组，元素为 external_id = app_token/table_id/record_id）；同步飞书时跳过，不再更新也不重新新建
+pub(crate) const KEY_FS_TRANSFERRED: &str = "feishu_transferred";
 
 /// 选中的一个禅道项目；name 为保存时禅道上的项目名（同步条目的项目名即取它）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1092,6 +1094,22 @@ pub(crate) fn zentao_projects(conn: &Connection) -> Result<Vec<ZentaoProject>, S
 /// 禅道项目名规整为清单名称（与同步时的 project_lookup 一致：去首尾空白、最多 50 字）
 pub(crate) fn zentao_project_name(name: &str) -> String {
     name.trim().chars().take(50).collect()
+}
+
+/// §16：已转给禅道的飞书记录
+pub(crate) fn feishu_transferred(conn: &Connection) -> Result<HashSet<String>, String> {
+    let v = get_setting(conn, KEY_FS_TRANSFERRED)?;
+    Ok(if v.is_empty() { HashSet::new() } else { serde_json::from_str::<Vec<String>>(&v).unwrap_or_default().into_iter().collect() })
+}
+
+/// §16：记下一条已转给禅道的飞书记录（去重，保持加入顺序）
+pub(crate) fn add_feishu_transferred(conn: &Connection, external_id: &str) -> Result<(), String> {
+    let v = get_setting(conn, KEY_FS_TRANSFERRED)?;
+    let mut list: Vec<String> = if v.is_empty() { Vec::new() } else { serde_json::from_str(&v).unwrap_or_default() };
+    if !list.iter().any(|x| x == external_id) {
+        list.push(external_id.to_string());
+    }
+    set_setting(conn, KEY_FS_TRANSFERRED, &serde_json::to_string(&list).map_err(|e| e.to_string())?)
 }
 
 /// 禅道密码只显示固定掩码（不透露任何字符），未设置时为空

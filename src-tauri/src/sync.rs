@@ -127,12 +127,12 @@ impl Remotes {
 
 // ---------------------------------------------------------------- 时间
 
-fn local_now(conn: &Connection) -> Result<String, String> {
+pub(crate) fn local_now(conn: &Connection) -> Result<String, String> {
     conn.query_row("SELECT strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')", [], |r| r.get(0)).map_err(|e| e.to_string())
 }
 
 /// 本地时区相对 UTC 的秒数（换算飞书日期时间戳）
-fn tz_offset(conn: &Connection) -> Result<i64, String> {
+pub(crate) fn tz_offset(conn: &Connection) -> Result<i64, String> {
     conn.query_row(
         "SELECT CAST(strftime('%s', 'now', 'localtime') AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)",
         [],
@@ -658,7 +658,13 @@ pub async fn preview(db: &Db, store: &PendingPlan, remotes: &Remotes, config_err
     let mut plan: Vec<Planned> = Vec::new();
     if let Some(cfg) = remotes.feishu.as_ref().filter(|_| wants("feishu")) {
         match feishu::Client::new(cfg)?.pull(offset).await {
-            Ok(items) => plan_source(&*lock()?, "feishu", &items, None, &HashSet::new(), &mut plan)?,
+            Ok(mut items) => {
+                let conn = lock()?;
+                // §16：已推送到禅道的飞书记录不再同步（不更新那条已转为禅道的条目，也不重新新建）
+                let gone = db::feishu_transferred(&conn)?;
+                items.retain(|r| !gone.contains(&r.ext_id));
+                plan_source(&conn, "feishu", &items, None, &HashSet::new(), &mut plan)?
+            }
             Err(e) => errors.push(format!("飞书：{e}")),
         }
     }
@@ -1678,6 +1684,40 @@ mod tests {
         assert_eq!(put.body, json!({"fields": {"状态": "已完成"}}));
         let m = by_ext(&db, "record", &rid("rec4"));
         assert_eq!((m.status.as_str(), m.pending_writeback, m.sync_error.as_str()), ("done", None, ""));
+    }
+
+    /// §16：飞书条目推送到禅道后，该飞书记录不再更新这条条目，也不会被重新新建
+    #[test]
+    fn feishu_record_pushed_to_zentao_is_no_longer_synced() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(feishu_data()));
+        let srv = feishu_server(state.clone());
+        let db = new_db();
+        let remotes = fs_remotes(&srv.base);
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        let m = by_ext(&db, "record", &rid("rec1"));
+        let d = zentao::TaskDraft { name: m.title.clone(), desc: m.content.clone(), deadline: "2026-12-30".into(), pri: 3, r#type: "devel".into(), estimate: None };
+        let c = crate::push::convert(&db.lock().unwrap(), m.id, "777", "http://z/index.php?m=task&f=view&taskID=777", "演示项目甲", &d).unwrap();
+        assert_eq!((c.source.as_str(), c.external_type.as_deref(), c.external_id.as_deref()), ("zentao", Some("task"), Some("777")));
+        assert_eq!(db::feishu_transferred(&db.lock().unwrap()).unwrap(), HashSet::from([rid("rec1")]));
+        // 飞书上改名、改为完成值：预览中既没有对它的更新/完成，也没有新建
+        {
+            let mut s = state.lock().unwrap();
+            s["page1"][0]["fields"]["任务名"] = json!("飞书改名");
+            s["page2"] = json!([record("rec4", json!([{"id": "ou_me"}]), json!("无项目记录（改）"), "待开始", None)]);
+        }
+        let store = PendingPlan::default();
+        let pv = run(preview(&db, &store, &remotes, vec![], None)).unwrap();
+        assert_eq!(kinds(&pv), [format!("{}:update", rid("rec4"))], "rec1 不进预览");
+        state.lock().unwrap()["page1"][0]["fields"]["状态"] = json!("已完成");
+        let pv = run(preview(&db, &store, &remotes, vec![], None)).unwrap();
+        let ids: Vec<i64> = pv.items.iter().map(|i| i.id).collect();
+        apply_plan(&db, &store, &pv.preview_id, &ids).unwrap();
+        assert!(find(&db, "record", &rid("rec1")).is_none(), "不重新新建");
+        let after = db::get_memo(&db.lock().unwrap(), m.id).unwrap();
+        assert_eq!((after.source.as_str(), after.title.as_str(), after.status.as_str()), ("zentao", "导出报表加一列", "todo"), "不被飞书更新/完成");
+        assert_eq!(memos(&db).len(), 2);
+        assert_eq!(srv.count("PUT", "/open-apis/"), 0, "推送不回写飞书");
     }
 
     #[test]

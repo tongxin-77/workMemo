@@ -407,6 +407,8 @@ workMemo/
 | `list_work_dirs` | 无 | §15，条目用过的工作目录（去重，最近修改的在前，至多 50 个） |
 | `work_dir_info` | `dir` | §15，`{ exists, git }`：`git -C <dir> rev-parse --is-inside-work-tree`（无窗口，3 秒超时），前端按目录缓存 |
 | `open_work_dir` | `id` | §15，`explorer.exe <工作目录>` 打开资源管理器 |
+| `zentao_push_options` | `id` | §16，推送弹窗的选项：`{ projects: [{ id, name, executions: [{ id, name, status, begin, end }], error }], project_id, execution_id, account, types: [{ value, label }] }`；只列设置中所选项目下未关闭的执行（最近开始的在前），单个项目取执行失败时该项带 `error`、其他照常；`project_id` / `execution_id` 为预选（条目项目名与所选禅道项目同名时取其最近的未关闭执行，否则 null）；禅道条目、禅道未启用或未选项目时报错 |
+| `zentao_push` | `id, input: { project_id, execution_id, name, desc, deadline, pri, type, estimate? }` | §16，在禅道建任务并把条目转为禅道任务，返回更新后条目；创建失败时本地不变、报禅道原始错误；进行中的随即「开始」，失败只记 ⚠；已完成的返回时 `pending_writeback = {}`、`sync_error` 为“回写失败：尚未填写本次消耗工时”，由前端接着弹完成工时窗 |
 | `ai_prefill_finish` | `id` | §15，完成禅道任务弹窗的预填 `{ hours, basis, comment, source: "ai" \| "rule" \| "zentao" \| "none", commits, ai_error }`；从不因 AI / git / 禅道失败而报错，只回退 |
 
 ## 10. 页面设计
@@ -445,6 +447,7 @@ workMemo/
 - 第 5 步同步预览弹窗：顶部“飞书、禅道有 N 项变化，已勾选 M 项”；按 **新增 / 更新 / 完成 / 来源已移除** 分组（左侧色条区分，空组不显示），每组标题带全选勾选框（部分勾选显示半选）与“已选 / 总数”；每条有勾选框（默认全选）、来源小标与标题。新增显示类型（AI 判定）、项目（清单中没有的标“新建”）、截止；更新/完成显示字段“前 → 后”；移除说明“条目保留，标 ⚠”。底部显示待回写重试结果与问题，[取消]（什么都不写；未勾选/取消的变化不记为拒绝，下次同步再出现）[确认同步 M 项]（M = 0 时禁用）。
 - 第 5 步：禅道任务条目切到“已完成”时先弹小窗“本次消耗工时 [0] 小时”，确认后才调用 `set_memo_status`；取消则不改状态。§15 起该小窗打开时 AI 预填工时与“完成说明”，见 15.3。
 - §15：装了 Claude Code 时，时间线行 / 看板卡片显示 [›_ Claude] 小标：已关联会话的常显，点击 `claude_open_session`（会话已不存在则提示并可新开）；未关联的悬停时出现，点击打开“新开 Claude 会话”弹窗。只有工作目录（没关联会话，或没装 Claude）时改为常显的中性色 [📁 目录末段] 小标，点击弹出小菜单：打开文件夹 / 新开 Claude 会话（装了 Claude 时）/ 更改目录（系统目录选择框，即时 `set_work_dir`）。
+- §16：非禅道条目（本地、飞书）在禅道已启用且选了项目时，时间线行 / 看板卡片悬停出现 [⋯] 小按钮，菜单“同步到禅道…”打开推送弹窗（见 16.2）；禅道条目不显示该按钮。
 - 3.5 项目：筛选行加“项目”下拉（启用项目 + “无项目”）；时间线行、看板卡片在标题后显示项目小标（停用项目照常显示名称，颜色变灰）。
 - 3.5 追问：有问题的条目显示“❓ 待确认 N”，点击弹出小气泡（`AiQuestions.vue`）：
 
@@ -505,6 +508,7 @@ workMemo/
 - 渠道为可输入下拉，预置：飞书、会议、口头、禅道、邮件。
 - 3.5：项目、提出人为可搜索下拉（`el-select filterable allow-create`），选项为启用清单（人员按名称和别名搜索）；当前值是停用项时仍显示其名称（标“已停用”）。输入清单外名称回车，提示“『xx』不在清单中，加入清单？”，确认后 `save_dict_item` 新建并选中，取消则清空输入。
 - 第 5 步：同步条目的标题、内容、截止时间只读（以远端为准，下次同步会覆盖；项目在远端有值时也只读）；状态、优先级、标签、本地备注（`local_note`，仅同步条目显示该输入框）可改，见 13.3。
+- §16：编辑已有的非禅道条目时（禅道已启用且选了项目），底部 [删除] 右侧加 [同步到禅道…]：关闭本弹窗（未保存的修改不带过去）并打开推送弹窗。
 - §15：编辑已有条目时，标签下方加两行，相互独立、都即时生效（不经过“保存”），新建条目保存后才能设置：
   - “工作目录”：目录下拉（其他条目用过的目录 + 最近的 Claude 会话目录，去重）+ [浏览…] + [清除]，下面一行小字“Git 仓库 ✓ / 非 Git 目录，预填工时查不到提交 / 目录不存在”。不依赖 Claude，未装 Claude 也显示。
   - “Claude”：会话下拉（标题 · 目录末段 · 相对时间）+ [打开] + [新开会话]；关联的会话不在工作目录（或其子目录）下时，下面一行小字“会话目录与工作目录不同：<会话目录> [改用会话目录]”。未装 Claude 时显示提示。见 15.2。
@@ -580,6 +584,7 @@ workMemo/
 | 3.6 Agent 对话面板 | 依次：`agent.rs` 工具定义与读工具 → 循环与步数上限 → 写工具确认卡与 `agent_confirm` → 面板 UI 与 `Ctrl J` → 上下文裁剪 | DeepSeek/Qwen/Kimi 各配置一次：“明天要做什么”只读、直接回答且结果与时间线一致；“把张三的需求都标成进行中”出现一张含 N 项“待处理→进行中”的卡片，点“取消”数据不变，重发后点“确认执行”全部生效、列表自动刷新；“给项目A加一条需求：…”卡片列出新建字段；“删除 xx”必出卡片；执行前在列表手改了该条则确认时报“已被修改”；构造需 >8 步的指令时停止并提示；[清空] 后上下文消失；未配置 AI 时面板显示“去设置”；全程无 SQL 由 AI 生成 |
 | 4. 打包 | `npm run tauri build` 产出 NSIS 安装包（`bundle.targets` 已改为 `["nsis"]`），编写 README；检查更新与本机发版流程见第 14 节（代码与 `scripts/`、发版 skill 已就绪，**尚未打包、未发版**，待生成签名密钥） | 产出 `.exe` 安装包（约 5–10 MB）；本机安装后能启动并走通步骤 1~3.6；卸载重装后原数据仍在；有私钥时 `npm run tauri build` 额外产出 `.sig`；按第 14 节发布 `v0.1.1` 后 release 含安装包、`.sig`、`latest.json`，装着 0.1.0 的机器启动后弹出更新并能装上 |
 | 5. 飞书/禅道同步 | 依次：迁移脚本 → 设置页与两个“测试连接” → 禅道拉取 → 飞书拉取 → 完成回写 → 同步预览与确认；设计见第 13 节 | 旧库升级后原数据完好、`user_version = 2`；两个“测试连接”成功；设置里点“从禅道获取项目”列出未关闭项目（勾“含已关闭”后含已关闭的），可搜索、多选，保存后所选项目出现在项目清单（停用的被重新启用），取消勾选后清单不变；未选项目时点“同步”提示“请先在设置中选择禅道项目”、不拉取禅道；同步的禅道任务/Bug 只来自所选项目且带上该项目（无项目或其他项目的 Bug 不出现）；取消勾选某项目后，其已同步条目不再更新、不进预览、不被标“来源已移除”，本地完成仍回写禅道；点“同步”后所选项目中禅道指派给我且未关闭的任务/Bug、飞书负责人是我的记录各出现一次，再点一次不重复；远端改标题/截止后再同步本地随之更新；远端关闭后本地变已完成；远端改派他人后本地显示 ⚠ 来源已移除；本地完成禅道任务（填 1 小时）、Bug、飞书记录后，远端分别变为已完成/已解决/完成值；断网时完成 → 本地仍已完成且显示 ⚠，恢复网络再同步后回写成功、⚠ 消失；启动应用与放置不动都不会自动同步；点“同步”无变化时提示“已是最新”、不弹窗，有变化时弹出预览（新增/更新/完成/来源已移除分组、默认全选、新增显示 AI 判定的类型与项目“新建”标记），点“取消”本地不变，取消勾选部分条目后确认只写入勾选的、其余下次同步再出现，预览开着时在列表改了某条则确认后该条被跳过并提示“已跳过 1 条：本地已修改”；前端任何接口返回中都看不到 app_secret/密码明文 |
+| 16. 推送本地任务到禅道 | 依次：创建/开始接口核实（文档 + SDK + 用户示例，只读 GET 核对执行形状）→ `zentao_push_options` / `zentao_push` 与本地转换 → 飞书“已转出”标记 → 推送弹窗与行/卡片菜单、编辑弹窗入口；设计见第 16 节；数据库结构不变（`user_version` 仍为 3） | 本地条目点“同步到禅道…”：弹窗只列所选项目下未关闭的执行，条目项目与禅道项目同名时预选其最近的执行，标题/内容/截止/优先级已带入、类型为开发、指派给我；确认后禅道中出现该任务（指派给我、优先级与截止正确），本地条目显示“禅道”小标、项目为该禅道项目，标题/内容/截止变只读，标签/本地备注/工作目录/Claude 会话不变；本地进行中的推送后禅道任务为进行中；已完成的推送后立即弹完成工时窗（AI 预填），确认后禅道任务已完成，取消则显示 ⚠ 可点补填；断网或禅道拒绝创建时提示原始错误、本地不变；飞书条目推送后再点“同步”，该飞书记录不进预览、不新建条目，飞书上该记录不变；禅道条目没有“同步到禅道” |
 | 15. Claude 会话联动 + AI 预填工时 | 依次：2→3 迁移（先在真实库备份的副本上验证）→ 会话扫描与检测 → 打开命令构造（可单测）→ 弹窗下拉与新开会话 → 行/卡片快捷入口 → 设置检测状态 → 完成弹窗预填（git → 规则估算 → AI → 回退）与完成说明回写；设计见第 15 节 | 旧库启动后 `user_version = 3`、原数据逐字段不变；编辑弹窗的 Claude 下拉默认只列任务目录下的会话、按最后活动排序，切“全部”列出全部，选中后任务目录变为该会话 cwd；[打开] 在 Tether（≥0.8.2）或 Windows Terminal 中 `claude --resume` 打开该会话、工作目录正确；删掉会话文件后点打开提示“会话已不存在（可能已被清理）”并可新开；[新开会话] 可选最近目录或浏览，初始提示可改可清空，启动后任务立即记下会话 id 与目录，在 Claude 中看到以任务标题命名的会话；未装 Claude 时入口隐藏、弹窗显示提示；设置显示 Claude / Tether 版本与是否支持一键打开；完成一个有目录的禅道任务：弹窗先显示“AI 预填中…”，随后填入工时、“依据：…”与完成说明，改过的字段不被覆盖，确认后禅道任务备注为该说明（留空时为“由 workMemo 标记完成”）；断开 AI 或目录不是 git 仓库时弹窗照常可用，依据显示“规则估算/禅道剩余，未经 AI”；任何情况下不确认就不回写 |
 
 ## 12. 待确认问题
@@ -604,6 +609,8 @@ workMemo/
 
 2026-12-16 新增（§15 Claude 会话联动与 AI 预填工时，用户已定）：一个任务关联一个 Claude 会话（可换），编辑弹窗与行/卡片快捷入口；下拉默认按任务目录过滤、可切“全部”，选中即关联、任务目录改为会话 cwd；未关联时“新开会话”由用户选目录（最近的 Claude 目录 + 浏览，默认任务目录），初始提示 = 标题 + 内容、确认前可改可清空，会话 id 与目录立即存到任务上；会话文件不在时提示“会话已不存在（可能已被清理）”并可新开；未装 Claude 隐藏入口；设置只读显示 Claude / Tether 检测状态。打开方式：Tether ≥ 0.8.2 用其 `--new` CLI，否则 Windows Terminal → pwsh → powershell → 新控制台。完成禅道任务时 AI 预填工时与完成说明（只预填，确认后才提交），提交匹配先任务号后时间窗口，规则估算的 2 小时 / 0.5 小时暂为代码常量、不进设置。**本地重新打开任务不会在禅道中重新激活**（维持 13.4 只回写“完成”的规则）。
 
+2026-12-17 新增（§16 推送本地任务到禅道，用户已定）：逐条手动推送（编辑弹窗与行/卡片菜单“同步到禅道…”），只对非禅道条目、禅道已配置且选了项目时提供；弹窗选 项目 → 执行（只列所选项目下未关闭的执行，项目同名时自动预选最近的执行），任务名/描述/截止/优先级由条目带入可改，指派给我，类型默认“开发”，预计工时可选；建好后条目**转为禅道同步条目**（之后按 13.3 以禅道为准、完成自动回写），进行中的同时在禅道中「开始」，已完成的接着走完成工时流程；**飞书任务也能推；推后飞书记录不再同步到该条目**（也不会被重新新建），不回写飞书，飞书记录保持原样。数据库结构不变：已转出的飞书记录存 setting `feishu_transferred`。
+
 3.5 / 3.6 待确认（当前按括号内默认处理）：
 
 - Q13 已定：迁移时**不**把标签导入项目清单，标签保持原样。
@@ -623,7 +630,7 @@ workMemo/
 
 ### 13.2 配置项（setting 表，均由 `get_settings` / `save_settings` 读写）
 
-`sync_last_at`（最近一次同步完成时间，只读）；飞书：`feishu_enabled`、`feishu_app_id`、`feishu_app_secret`（掩码）、`feishu_open_id`（我在该应用下的 open_id）、`feishu_tables`（JSON 数组，每项 `{ app_token, table_id, assignee_field, status_field, done_value, title_field, content_field, due_field, project_field }`，`project_field` 可空；多表只是循环，成本低故支持）；禅道：`zentao_enabled`、`zentao_url`、`zentao_account`、`zentao_password`（掩码，明文存储同 api_key）、`zentao_projects`（所选项目，JSON 数组 `[{ id, name }]`，name 为保存时禅道上的项目名，同步条目的项目名即取它；禅道改名后重新获取并保存即更新）。
+`sync_last_at`（最近一次同步完成时间，只读）；飞书：`feishu_enabled`、`feishu_app_id`、`feishu_app_secret`（掩码）、`feishu_open_id`（我在该应用下的 open_id）、`feishu_tables`（JSON 数组，每项 `{ app_token, table_id, assignee_field, status_field, done_value, title_field, content_field, due_field, project_field }`，`project_field` 可空；多表只是循环，成本低故支持）；禅道：`zentao_enabled`、`zentao_url`、`zentao_account`、`zentao_password`（掩码，明文存储同 api_key）、`zentao_projects`（所选项目，JSON 数组 `[{ id, name }]`，name 为保存时禅道上的项目名，同步条目的项目名即取它；禅道改名后重新获取并保存即更新）；§16：`feishu_transferred`（已推送到禅道的飞书记录，JSON 数组，元素为飞书 `external_id`；同步飞书时跳过这些记录，不在设置页显示）。
 
 ### 13.3 字段归属与状态映射
 
@@ -657,6 +664,7 @@ workMemo/
 | 禅道 | 我的任务 | 所选项目 → `GET /projects/{id}/executions` → `GET /executions/{id}/tasks` | **无“指派给我”接口**，遍历后按 `assignedTo` == 我的账号过滤；跳过 `status = closed` 的执行 |
 | 禅道 | 我的 Bug | 所选项目 → `GET /projects/{id}/bugs` | 同上过滤，并按 Bug 的 `project` == 该项目过滤；`status`、`assignedTo` 兼容字符串与对象（如 `{account,…}`、`{code,name}`） |
 | 禅道 | 完成任务 / 解决 Bug | `POST /tasks/{id}/finish`、`POST /bugs/{id}/resolve` | finish 必填 `currentConsumed`、`finishedDate`，未开始的任务还须 `realStarted`（2026-12-15 已在真实禅道确认）；resolve 必填 `resolution`（`fixed` = 已解决），`resolvedBuild` 可选（填 `trunk` = 主干） |
+| 禅道 | 推送：建任务 / 开始（§16） | `POST /executions/{id}/tasks`、`POST /tasks/{id}/start` | 见 16.3（按文档/SDK/用户示例核实，未实测写入） |
 | 飞书 | 取 token | `POST https://accounts.feishu.cn/oauth/v3/token` | `grant_type=client_credentials`、`client_id`、`client_secret` → `access_token`、`expires_in`（≤2 小时，按 `expires_in` 提前刷新；JWT 较长）。旧接口 `POST /open-apis/auth/v3/tenant_access_token/internal`（`app_id`/`app_secret`）官方标为历史版本、不推荐 |
 | 飞书 | 查我的记录 | `POST /open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/search?page_size=500&page_token=…` | body `{ field_names, filter: { conjunction: "and", conditions: [{ field_name: 负责人字段, operator: "is", value: [open_id] }] } }`；按 `has_more`/`page_token` 翻页；记录含 `record_id`、`fields`、`record_url`（存为 `external_url`）；限 20 次/秒 |
 | 飞书 | 回写状态 | `PUT /open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/{record_id}` | 增量更新；单选、文本字段值均为字符串（单选值不存在会自动新建选项，故完成值须与选项完全一致） |
@@ -755,3 +763,46 @@ workMemo/
 - Tether 的 `--new` CLI 已随 0.8.2 发布（2026-12-16）；Tether 路径需装上 0.8.2 后实机验证。
 - wt.exe 会把命令行重新拼给子进程，含换行的初始提示在 wt 路径下的表现需实机确认（pwsh / Tether 路径不受影响）。
 - AI 估算的工时只作参考，最终以用户确认的值为准。
+
+## 16. 推送本地任务到禅道
+
+> 2026-12-17 用户已定（见第 12 节）。代码：`src-tauri/src/push.rs`（选项、校验、推送、本地转换）、`zentao.rs`（`list_executions` / `create_body` / `create_task` / `start_task`）、`sync.rs`（飞书跳过已转出记录）；前端 `PushDialog.vue`、`MemoMenu.vue`、`utils/push.ts`、`utils/pushState.ts`。数据库结构不变（`user_version` 仍为 3）。
+
+### 16.1 流程
+
+- 入口：编辑弹窗 [同步到禅道…]、时间线行 / 看板卡片的 [⋯] 菜单。只对 `source ≠ zentao` 的条目，且禅道已启用、配置完整（服务器/账号/密码）并选了项目时提供；Rust 端同样拒绝禅道条目。
+- 打开弹窗即 `zentao_push_options`：逐个所选项目 `GET /projects/{id}/executions`，去掉 `closed`，按 `begin`、`id` 倒序；某个项目失败（如无权访问返回非 JSON）只在该项目上提示。
+- 确认 `zentao_push`：校验 → `POST /executions/{eid}/tasks` → 失败则**本地什么都不变**，弹窗内显示“禅道创建任务失败（状态）：禅道原始错误”；成功 → 一个事务内本地转换（16.4）→ 本地是进行中则 `POST /tasks/{id}/start`。创建成功但本地转换失败（极少）时提示任务号并提醒勿重复推送。
+- 本地已完成：转换时 `pending_writeback = {}`、`sync_error = 回写失败：尚未填写本次消耗工时`，前端随即打开完成工时窗（§15 AI 预填），确认后 `set_memo_status(done, 工时, 说明)` 即 13.4 的正常完成回写；取消则保留 ⚠，点 ⚠ 可补填（与“禅道拒绝”同样可点），点 [同步] 时也会按 13.4 重试。
+- 「开始」失败：条目仍已转换，`sync_error = 回写失败：禅道「开始」失败（原因），完成时会补上实际开始时间`。**不自动重试**「开始」（偏离：现有回写重试只针对“完成”）；之后本地完成时 finish 自带 `realStarted`（13.4），回写成功即清除该 ⚠。
+
+### 16.2 弹窗
+
+顶部一行去向：`[本地|飞书] → [禅道] 项目 / 执行`（随选择变化）。字段：项目、执行（名称、起止、非进行中时标状态）、任务名*（← 标题）、类型（禅道 9 种，默认开发）、优先级（高/中/低 → pri 2/3/4）、截止*（← 截止时间；禅道必填，条目无截止时须选）、预计工时（可不填）、指派给（只读，= 设置中的禅道账号）、描述（← 内容）。底部说明推送后的变化（进行中会「开始」、已完成会接着填工时、飞书记录保持原样）。[取消] [在禅道中创建]。
+
+### 16.3 接口（按文档/SDK/用户示例核实，未实测写入）
+
+来源：禅道官方 RESTful API v1 文档 zentao.net/book/api/716.html（创建任务）、967.html（开始任务），v2 文档 post-tasks-2207.html（对照 `desc`）；go-zentao SDK `zentao/tasks.go`（`TaskCreateMeta`、`StartByID`）；用户可用示例 `example/tasks`（`-create`）、`example/novabatch*`、`task175` / `task248`（Create → StartByID → FinishByID）。2026-12-17 只读核对真实禅道 `GET /projects/{id}/executions`：`{page,total,limit,executions}`，执行项含 `id`(int)、`name`、`status`(str)、`begin` / `end`（`YYYY-MM-DD`）、`project`、`type`、`parent`、`openedDate`（UTC ISO）等。
+
+| 项 | 文档 | SDK / 用户示例 | 采用 |
+| --- | --- | --- | --- |
+| 创建 `POST /executions/{id}/tasks` 必填 | `name`、`type`、`assignedTo`、`estStarted`、`deadline` | 示例均发这 5 项 + `pri`、`estimate` | 都发；`estStarted` = 今天（截止早于今天时取截止日） |
+| `assignedTo` | string（例 `"admin"`） | `[]string{账号}`（SDK 类型与用户全部可用示例） | **数组 `[账号]`**（按用户可用示例） |
+| `desc` | v1 文档请求体未列（只在响应中）；v2 列为可选 string | SDK 无 | 非空时发：纯文本转义 `& < >`、换行写 `<br />`（同步回来 `html_to_text` 还原）；**v1 是否接受未核实**，不接受时禅道任务描述为空 |
+| `pri` / `estimate` | 可选 int / float | 示例 `pri: 3`，`estimate` 小数 | pri 2/3/4；estimate 只在填了时发 |
+| 返回 | 新任务对象，`status = wait` | `TaskCreateMsg.id` | 取 `id`；2xx 但无 id 视为失败并提示到禅道核对 |
+| 开始 `POST /tasks/{id}/start` | `left` 必填；`realStarted`、`consumed`、`assignedTo`、`comment` 可选；例 `realStarted: "2022-12-02 11:04:59"` | SDK / 示例只发 `comment`，且示例不检查 HTTP 状态（成功与否不能证明） | 发 `{realStarted: 本地 YYYY-MM-DD HH:MM:SS（同 13.4 的格式）, left, comment: "由 workMemo 开始"}`；`left` = 预计工时，未填为 1（禅道中剩余为 0 会直接完成任务）；不发总消耗 `consumed` |
+
+### 16.4 本地转换
+
+`source = zentao`、`external_type = task`、`external_id` = 新任务 id、`external_url` = `{url}/index.php?m=task&f=view&taskID={id}`（同 13.5 的未核实格式）、`project_id` = 所选禅道项目（按名称引用，不在清单则加入）且 `project_remote = 1`、标题/内容/截止/优先级 = 弹窗中确认的值、`synced_at` = 现在、`updated_at` = 现在（进行中的同步预览因指纹变化而跳过该条）。保留：状态、类型、标签、本地备注、渠道、提出人、工作目录、Claude 会话、AI 追问。之后按 13.3 以禅道为准（弹窗只读），完成按 13.4 自动回写；下次同步按 `(zentao, task, id)` 匹配到它（新任务在所选项目、指派给我）。
+
+飞书条目：同一事务中把原 `external_id` 加入 `feishu_transferred`；同步飞书时先从拉取结果中去掉这些记录，故既不更新这条（已是禅道）条目，也不会重新新建，也不会标“来源已移除”。**不回写飞书，飞书记录保持原样**（状态不变、负责人不变）。如需重新同步该飞书记录，目前只能手动从 `feishu_transferred` 中删除（无界面）。
+
+### 16.5 未核实 / 风险
+
+- 以上写接口均未在真实禅道上实测（按用户规定只做了只读 GET）；首次真实推送请按回复中的清单核对。
+- v1 创建是否接受 `desc`、是否同时接受字符串与数组形式的 `assignedTo`（文档写 string，按示例发数组）。
+- 「开始」只按文档字段发送；`left` 默认 1 小时是为避免禅道把剩余 0 的任务直接完成，与用户实际剩余可能不符（禅道中可改）。
+- “最近的执行”按开始日期倒序，可能预选到尚未开始（`wait`）的下一迭代；弹窗中可改。
+

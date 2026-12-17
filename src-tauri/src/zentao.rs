@@ -41,6 +41,70 @@ pub struct ProjectInfo {
     pub status: String,
 }
 
+/// §16 推送任务后「开始」的备注
+pub const START_COMMENT: &str = "由 workMemo 开始";
+
+/// §16 推送弹窗的执行（只列未关闭的）
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExecutionInfo {
+    pub id: i64,
+    pub name: String,
+    pub status: String,
+    /// YYYY-MM-DD，可空
+    pub begin: String,
+    pub end: String,
+}
+
+/// §16 禅道任务类型（创建任务文档 716.html 的 type 枚举）
+pub const TASK_TYPES: [(&str, &str); 9] = [
+    ("devel", "开发"),
+    ("design", "设计"),
+    ("request", "需求"),
+    ("test", "测试"),
+    ("study", "研究"),
+    ("discuss", "讨论"),
+    ("ui", "界面"),
+    ("affair", "事务"),
+    ("misc", "其他"),
+];
+
+/// §16 创建任务的字段（已校验）
+#[derive(Debug, Clone)]
+pub struct TaskDraft {
+    pub name: String,
+    pub desc: String,
+    pub deadline: String,
+    pub pri: i64,
+    pub r#type: String,
+    pub estimate: Option<f64>,
+}
+
+/// 纯文本 → 禅道描述 HTML：转义 & < > 并把换行写成 <br />（同步回来时 html_to_text 还原）
+fn text_to_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace("\r\n", "\n").replace('\n', "<br />")
+}
+
+/// §16 创建任务的请求体：assignedTo 按 go-zentao SDK 与用户可用示例发数组 [账号]（官方文档写 string）；
+/// estStarted / deadline 文档标为必填：estStarted = 今天，截止早于今天时取截止日；desc 非空才发；estimate 只在填了时发
+pub fn create_body(d: &TaskDraft, account: &str, today: &str) -> Value {
+    let started = if d.deadline.as_str() < today { d.deadline.as_str() } else { today };
+    let mut b = json!({
+        "name": d.name,
+        "type": d.r#type,
+        "assignedTo": [account],
+        "pri": d.pri,
+        "estStarted": started,
+        "deadline": d.deadline,
+    });
+    if !d.desc.trim().is_empty() {
+        b["desc"] = text_to_html(d.desc.trim()).into();
+    }
+    if let Some(e) = d.estimate {
+        b["estimate"] = e.into();
+    }
+    b
+}
+
 /// token 只存内存，按 服务器|账号 缓存
 static TOKENS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
@@ -285,7 +349,7 @@ impl Client {
         Ok(out)
     }
 
-    fn view_url(&self, kind: &str, id: &str) -> String {
+    pub(crate) fn view_url(&self, kind: &str, id: &str) -> String {
         let base = self.cfg.url.trim_end_matches('/');
         format!("{base}/index.php?m={kind}&f=view&{kind}ID={id}")
     }
@@ -424,6 +488,47 @@ impl Client {
     /// §15：GET /tasks/{id}（AI 预填工时用：estimate / consumed / left / realStarted）
     pub async fn task(&self, id: &str) -> Result<Value, String> {
         self.get(&format!("/tasks/{id}")).await
+    }
+
+    /// §16：GET /projects/{pid}/executions 翻页取全，去掉已关闭的，按开始日期、id 倒序（最近的在前）。
+    /// 字段已于 2026-12-17 对照真实禅道只读核实：id(int)、name、status(str)、begin / end（YYYY-MM-DD）、project、type 等
+    pub async fn list_executions(&self, pid: i64) -> Result<Vec<ExecutionInfo>, String> {
+        let mut out: Vec<ExecutionInfo> = self
+            .list(&format!("/projects/{pid}/executions"), "executions")
+            .await?
+            .iter()
+            .filter_map(|e| {
+                Some(ExecutionInfo {
+                    id: id_of(&e["id"])?,
+                    name: e["name"].as_str().unwrap_or_default().trim().to_string(),
+                    status: code_of(&e["status"]),
+                    begin: date_of(&e["begin"]).unwrap_or_default(),
+                    end: date_of(&e["end"]).unwrap_or_default(),
+                })
+            })
+            .filter(|e| e.status != "closed")
+            .collect();
+        out.sort_by(|a, b| b.begin.cmp(&a.begin).then(b.id.cmp(&a.id)));
+        Ok(out)
+    }
+
+    /// §16：POST /executions/{eid}/tasks，返回新任务 id。2xx 但没有 id 也算失败（提示到禅道核对，避免重复创建）
+    pub async fn create_task(&self, eid: i64, body: &Value) -> Result<String, String> {
+        let path = format!("/executions/{eid}/tasks");
+        let (status, v, raw) = self.send(reqwest::Method::POST, &path, Some(body)).await?;
+        if !status.is_success() || failed(&v) {
+            return Err(format!("禅道创建任务失败（{status}）：{}", err_text(&v, &raw)));
+        }
+        id_of(&v["id"])
+            .map(|i| i.to_string())
+            .ok_or_else(|| "禅道返回成功但没有任务 id，请到禅道中核对是否已创建，避免重复推送".into())
+    }
+
+    /// §16：POST /tasks/{id}/start {realStarted, left, comment}。官方文档 left 必填（967.html）；
+    /// left 为 0 时禅道会直接把任务置为完成，故调用方保证 > 0。不发总消耗 consumed
+    pub async fn start_task(&self, id: &str, left: f64, now: &str) -> Result<(), WbError> {
+        let body = json!({"realStarted": now, "left": left, "comment": START_COMMENT});
+        self.write(&format!("/tasks/{id}/start"), body).await
     }
 
     /// POST /bugs/{id}/resolve {resolution: fixed, resolvedBuild: trunk, resolvedDate}；

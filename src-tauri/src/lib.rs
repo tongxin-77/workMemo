@@ -7,6 +7,7 @@ mod feishu;
 #[cfg(test)]
 mod mock;
 mod prefill;
+mod push;
 mod sync;
 mod zentao;
 
@@ -180,6 +181,8 @@ pub fn run() {
             claude::work_dir_info,
             claude::open_work_dir,
             prefill::ai_prefill_finish,
+            push::zentao_push_options,
+            push::zentao_push,
             is_debug,
         ])
         .run(tauri::generate_context!())
