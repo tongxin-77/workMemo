@@ -1,7 +1,7 @@
 //! §15 Claude 会话联动：扫描本机 Claude Code 会话、检测 Claude / Tether / 终端、构造并启动打开命令。
 //! - 会话文件：`<CLAUDE_CONFIG_DIR 或 %USERPROFILE%\.claude>\projects\<编码目录>\<session-id>.jsonl`（内部格式，宽松解析：
 //!   跳过未知/坏行；cwd 取自记录本身，从不解码目录名；标题 = 最后一条 ai-title → last-prompt → 首条用户消息）。
-//! - 打开：Tether ≥ 0.9.0 用 `tether.exe --new --cwd …`；否则 wt.exe → pwsh → powershell（-EncodedCommand）→ 直接在新控制台运行 claude.exe。
+//! - 打开：Tether ≥ 0.8.2 用 `tether.exe --new --cwd …`；否则 wt.exe → pwsh → powershell（-EncodedCommand）→ 直接在新控制台运行 claude.exe。
 //!   一律 `std::process::Command` 逐个 `.arg()`，不拼 `cmd /c` 字符串。命令构造是纯函数（build_launch），可单测。
 
 use std::collections::HashMap;
@@ -20,7 +20,7 @@ use crate::commands::Db;
 use crate::db::{self, Memo};
 
 /// Tether 从此版本起支持 `--new --cwd … [--resume …] [-- 命令]`
-pub const TETHER_MIN: (u64, u64, u64) = (0, 9, 0);
+pub const TETHER_MIN: (u64, u64, u64) = (0, 8, 2);
 /// 关联的会话文件已不存在（前端据此提示并提供“新开会话”）
 pub const SESSION_GONE: &str = "会话已不存在（可能已被清理）";
 const TITLE_MAX: usize = 60;
@@ -341,7 +341,7 @@ pub struct Status {
     pub claude_version: Option<String>,
     pub tether_path: Option<String>,
     pub tether_version: Option<String>,
-    /// Tether ≥ 0.9.0：一键在 Tether 中打开
+    /// Tether ≥ 0.8.2：一键在 Tether 中打开
     pub tether_supported: bool,
     /// 实际会用的打开方式：tether / wt / pwsh / powershell / console；没装 Claude 为 None
     pub opener: Option<String>,
@@ -862,6 +862,7 @@ mod tests {
     #[test]
     fn versions_and_registry_parsing() {
         assert!(!tether_supported("0.8.1"));
+        assert!(tether_supported("0.8.2"));
         assert!(tether_supported("0.9.0"));
         assert!(tether_supported("v0.10.2"));
         assert!(tether_supported("1.0"));

@@ -47,7 +47,7 @@ test("初始提示 = 标题 + 内容", () => {
 
 test("设置里的检测状态", () => {
   const base = { claude_path: "C:\\c.exe", claude_version: "2.1.348", tether_path: "C:\\t.exe", tether_version: "0.8.1", tether_supported: false, opener: "wt" };
-  assert.deepEqual(statusLines(base), { claude: "已安装 v2.1.348", tether: "v0.8.1（不支持一键打开，需 ≥0.9.0）", ok: true });
+  assert.deepEqual(statusLines(base), { claude: "已安装 v2.1.348", tether: "v0.8.1（不支持一键打开，需 ≥0.8.2）", ok: true });
   assert.equal(statusLines({ ...base, tether_version: "0.9.0", tether_supported: true }).tether, "v0.9.0（支持一键打开）");
   assert.equal(statusLines({ ...base, claude_path: null, claude_version: null }).claude, "未检测到");
   assert.equal(statusLines({ ...base, tether_path: null, tether_version: null }).tether, "未安装（用 Windows Terminal 等打开）");

@@ -77,7 +77,7 @@ export function statusLines(s: ClaudeStatus | null) {
     ? "未安装（用 Windows Terminal 等打开）"
     : s.tether_supported
       ? `v${s.tether_version}（支持一键打开）`
-      : `${s.tether_version ? `v${s.tether_version}` : "版本未知"}（不支持一键打开，需 ≥0.9.0）`;
+      : `${s.tether_version ? `v${s.tether_version}` : "版本未知"}（不支持一键打开，需 ≥0.8.2）`;
   return { claude, tether, ok: !!s.claude_path };
 }
 

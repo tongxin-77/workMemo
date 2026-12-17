@@ -334,7 +334,7 @@ export interface ClaudeStatus {
   claude_version: string | null;
   tether_path: string | null;
   tether_version: string | null;
-  /** Tether ≥ 0.9.0 */
+  /** Tether ≥ 0.8.2 */
   tether_supported: boolean;
   /** tether / wt / pwsh / powershell / console；未装 Claude 为 null */
   opener: string | null;
