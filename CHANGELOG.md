@@ -4,12 +4,15 @@
 
 ## [未发布]
 
-### MCP
+## [0.1.2] - 2026-12-17
+
+### 新增
 
 - 新增 MCP 服务（`workmemo.exe --mcp`）：Claude Code 等大模型客户端可以查询、新建、修改备忘，回答待确认问题，维护项目/人员清单，取日报周报素材，同步飞书/禅道、推送到禅道、关联 Claude 会话
 - 删除、同步写入、推送到禅道、会回写飞书/禅道的完成等操作需在对话中二次确认
 - 设置里新增「MCP」：一键注册到 Claude Code、取消注册、复制配置给其他客户端
 - 通过 MCP 改动数据后，窗口里的列表约 2 秒内自动刷新
+- 启用方法：设置 → MCP → 注册到 Claude Code
 
 ## [0.1.1] - 2026-12-17
 
@@ -35,6 +38,7 @@
 - 检查更新
 - 浅色 / 深色主题
 
-[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.1...HEAD
+[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.2
 [0.1.1]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.1
 [0.1.0]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.0
