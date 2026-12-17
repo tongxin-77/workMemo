@@ -4,6 +4,15 @@
 
 ## [未发布]
 
+## [0.1.1] - 2026-12-17
+
+### 新增
+
+- 本地备忘与飞书任务可「同步到禅道」：在编辑弹窗或列表 / 看板菜单中操作
+- 选择禅道执行（自动预选），标题、描述、截止日期、优先级、类型与预计工时一并带入
+- 建好后自动转为禅道同步条目；进行中的会在禅道开始，已完成的走完成工时流程
+- 已推送的飞书任务不再被后续飞书同步更新或重复新建
+
 ## [0.1.0] - 2026-12-17
 
 首个版本。
@@ -19,5 +28,6 @@
 - 检查更新
 - 浅色 / 深色主题
 
-[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.0...HEAD
+[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.1
 [0.1.0]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.0
