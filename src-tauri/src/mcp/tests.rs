@@ -48,13 +48,6 @@ fn fail(s: &Server, name: &str, args: Value) -> String {
     v.as_str().unwrap().to_string()
 }
 
-fn try_ok(s: &Server, name: &str, args: Value) -> Result<Value, String> {
-    match call(s, name, args) {
-        (v, false) => Ok(v),
-        (v, true) => Err(v.as_str().unwrap().to_string()),
-    }
-}
-
 /// 第一步：必须返回预览与令牌、不执行
 fn step1(s: &Server, name: &str, args: &Value) -> Value {
     let p = ok(s, name, args.clone());
@@ -162,17 +155,6 @@ fn enable_zentao(s: &Server, base: &str) {
             ("zentao_projects", r#"[{"id":1,"name":"演示项目"}]"#),
         ],
     );
-}
-
-/// 同步有进程内“同一时刻只跑一个”锁（sync 模块的测试也在用），忙时重试
-fn retry_busy<T>(mut f: impl FnMut() -> Result<T, String>) -> T {
-    for _ in 0..400 {
-        match f() {
-            Err(e) if e.contains("正在同步") => std::thread::sleep(Duration::from_millis(50)),
-            r => return r.unwrap(),
-        }
-    }
-    panic!("同步一直忙");
 }
 
 static CLAUDE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -522,20 +504,19 @@ fn confirm_tokens_are_single_use_bound_and_expire() {
 
 #[test]
 fn sync_writeback_and_push_against_mock_zentao() {
+    // 同步有进程内“同一时刻只跑一个”锁，与 sync 模块的测试共用一把测试锁串行执行
+    let _serial = crate::sync::test_serial();
     let state = zt_state();
     let z = zt_mock(state.clone());
     let s = srv();
     enable_zentao(&s, &z.base);
     assert_eq!(ok(&s, "zentao_projects", json!({}))["selected_projects"], json!([{"id": 1, "name": "演示项目"}]));
 
-    // 预览：只读请求，不写库；同步锁忙时整体重试
-    let (pv, p, args) = retry_busy(|| {
-        let pv = try_ok(&s, "sync_preview", json!({"source": "zentao"}))?;
-        let ids: Vec<i64> = pv["items"].as_array().unwrap().iter().map(|i| i["id"].as_i64().unwrap()).collect();
-        let args = json!({"preview_id": pv["preview_id"], "selected_ids": ids});
-        let p = try_ok(&s, "sync_apply", args.clone())?;
-        Ok((pv, p, args))
-    });
+    // 预览：只读请求，不写库
+    let pv = ok(&s, "sync_preview", json!({"source": "zentao"}));
+    let ids: Vec<i64> = pv["items"].as_array().unwrap().iter().map(|i| i["id"].as_i64().unwrap()).collect();
+    let args = json!({"preview_id": pv["preview_id"], "selected_ids": ids});
+    let p = ok(&s, "sync_apply", args.clone());
     let items = pv["items"].as_array().unwrap();
     assert_eq!(items.len(), 2, "{pv}");
     assert!(items.iter().all(|i| i["kind"] == "create" && i["type"] == "task"));
@@ -544,7 +525,7 @@ fn sync_writeback_and_push_against_mock_zentao() {
     assert_eq!(p["preview"]["items"].as_array().unwrap().len(), 2);
     assert_eq!(ok(&s, "memo_list", json!({}))["total"], 0, "第一步不写入");
     assert!(fail(&s, "sync_apply", json!({"preview_id": "pv-x", "selected_ids": [1]})).contains("已过期"));
-    let r = retry_busy(|| try_ok(&s, "sync_apply", with_token(&args, &p)));
+    let r = ok(&s, "sync_apply", with_token(&args, &p));
     assert_eq!(r["created"], 2, "{r}");
     let find = |k: &str| ok(&s, "memo_list", json!({"keyword": k}))["items"][0]["id"].as_i64().unwrap();
     let (bug, task) = (find("远端 Bug"), find("远端任务"));
@@ -603,6 +584,7 @@ fn sync_writeback_and_push_against_mock_zentao() {
 
 #[test]
 fn secrets_never_in_any_output() {
+    let _serial = crate::sync::test_serial();
     let z = zt_mock(zt_state());
     let s = srv();
     enable_zentao(&s, &z.base);
@@ -642,19 +624,13 @@ fn secrets_never_in_any_output() {
     order.sort_by_key(|n| n == "memo_delete");
     for name in order {
         let a = args(&name);
-        let out = retry_busy(|| {
-            let o = s.handle(&line(3, "tools/call", json!({"name": name, "arguments": a}))).unwrap();
-            if o.contains("正在同步") { Err("正在同步".to_string()) } else { Ok(o) }
-        });
+        let out = s.handle(&line(3, "tools/call", json!({"name": name, "arguments": a}))).unwrap();
         // 两步确认的也走完第二步
         let v: Value = serde_json::from_str(&out).unwrap();
         if let Some(tk) = v["result"]["structuredContent"]["confirm_token"].as_str() {
             let mut a2 = a.clone();
             a2["confirm_token"] = json!(tk);
-            outputs.push(retry_busy(|| {
-                let o = s.handle(&line(4, "tools/call", json!({"name": name, "arguments": a2}))).unwrap();
-                if o.contains("正在同步") { Err("正在同步".to_string()) } else { Ok(o) }
-            }));
+            outputs.push(s.handle(&line(4, "tools/call", json!({"name": name, "arguments": a2}))).unwrap());
         }
         outputs.push(out);
     }

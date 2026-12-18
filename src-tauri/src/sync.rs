@@ -652,6 +652,14 @@ impl Drop for Busy {
     }
 }
 
+/// 测试用：BUSY 是进程级全局锁，凡是会走到 preview / apply_plan 的测试（含 mcp 模块的）都先拿这把锁串行执行，
+/// 否则并行测试互相撞上“正在同步，请稍候”
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 点“同步”：先重试待回写（直接写库，结果在返回值中）→ 拉取飞书、禅道 → 与本地对比 → 新增条目由 AI 一次批量判定类型（Q12）。
@@ -839,10 +847,8 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
 
     /// 同步有全局“同一时刻只跑一个”锁，这些测试串行执行
-    static SERIAL: StdMutex<()> = StdMutex::new(());
-
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        test_serial()
     }
 
     fn run<T>(f: impl std::future::Future<Output = T>) -> T {
