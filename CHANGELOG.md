@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [0.1.3] - 2026-12-18
+
 ### 新增
 
 - 所有任务都有「备注」，支持 Markdown；编辑弹窗里内容、备注可切换编辑 / 预览（同步条目的备注仍只存本地、同步不覆盖）
@@ -53,7 +55,8 @@
 - 检查更新
 - 浅色 / 深色主题
 
-[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.2...HEAD
+[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.3
 [0.1.2]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.2
 [0.1.1]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.1
 [0.1.0]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.0

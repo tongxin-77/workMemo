@@ -1,6 +1,6 @@
 [package]
 name = "workmemo"
-version = "0.1.2"
+version = "0.1.3"
 description = "workMemo 备忘录"
 authors = ["you"]
 edition = "2024"
