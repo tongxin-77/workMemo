@@ -1,7 +1,7 @@
 // 第 5 步同步相关的前端纯函数。运行：npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupPlan, lastSyncText, previewMessage, srcBadge, syncMessage } from "../src/utils/sync.ts";
+import { groupPlan, idChip, lastSyncText, memoIds, previewMessage, srcBadge, syncMessage } from "../src/utils/sync.ts";
 import type { PlanItem } from "../src/api/index.ts";
 
 test("同步结果提示：四个计数，有问题时附第一条", () => {
@@ -42,4 +42,19 @@ test("来源小标：飞书蓝、禅道青，本地没有", () => {
   assert.equal(zt.cls, "zt");
   assert.equal(zt.tip, "在禅道中打开Bug #201");
   assert.equal(srcBadge({ source: "local", external_type: null, external_id: null }), null);
+});
+
+test("ID 小标：禅道任务/Bug 显示禅道号，本地与飞书显示本地 id", () => {
+  const base = { id: 12, source: "local" as const, external_type: null, external_id: null };
+  assert.deepEqual(idChip(base), { text: "#12", tip: "点击复制本地 ID" });
+  assert.equal(idChip({ ...base, source: "zentao", external_type: "task", external_id: "5306" }).text, "#5306");
+  assert.deepEqual(idChip({ ...base, source: "zentao", external_type: "bug", external_id: "123" }), { text: "Bug#123", tip: "点击复制禅道 Bug 号" });
+  assert.equal(idChip({ ...base, source: "feishu", external_type: "record", external_id: "app/tbl/recA1" }).text, "#12");
+});
+
+test("编辑弹窗的 ID 列表：本地 id 加来源 id；飞书只取记录 id", () => {
+  const base = { id: 12, source: "local" as const, external_type: null, external_id: null };
+  assert.deepEqual(memoIds(base), [{ label: "本地 ID", text: "#12" }]);
+  assert.deepEqual(memoIds({ ...base, source: "zentao", external_type: "bug", external_id: "123" })[1], { label: "禅道 Bug", text: "#123" });
+  assert.deepEqual(memoIds({ ...base, source: "feishu", external_type: "record", external_id: "app/tbl/recA1" })[1], { label: "飞书记录", text: "recA1" });
 });

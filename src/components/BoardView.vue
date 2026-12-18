@@ -3,15 +3,16 @@ import AiQuestions from "./AiQuestions.vue";
 import { ref } from "vue";
 import { PRIORITY_LABEL, TYPE_LABEL, type Memo, type MemoStatus } from "../api";
 import { byDue, dueBadge, tagList, whoText } from "../utils/due";
-import { srcBadge } from "../utils/sync";
+import { idChip, srcBadge } from "../utils/sync";
 import { openExternal } from "../utils/hours";
 import SyncWarn from "./SyncWarn.vue";
 import ClaudeChip from "./ClaudeChip.vue";
 import MemoMenu from "./MemoMenu.vue";
+import IdChip from "./IdChip.vue";
 
 /** pending：AI 补全中的条目 id，显示为虚线卡片置于“待处理”列顶部 */
 const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[] }>();
-const emit = defineEmits<{ edit: [Memo]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
+const emit = defineEmits<{ detail: [Memo]; menu: [Memo, number, number]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
 
 const LANES: [MemoStatus, string, string][] = [
   ["todo", "待处理", "rgba(var(--c-ink), .3)"],
@@ -38,6 +39,12 @@ function onDragStart(e: DragEvent, m: Memo) {
 function onDragEnd() {
   dragging.value = null;
   overLane.value = null;
+}
+/** 右键菜单；菜单键 / Shift+F10 触发时没有鼠标坐标，菜单放在卡片左下 */
+function onMenu(e: MouseEvent, m: Memo) {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  if (e.clientX || e.clientY) emit("menu", m, e.clientX, e.clientY);
+  else emit("menu", m, r.left + 12, r.bottom - 4);
 }
 function onDrop(st: MemoStatus) {
   const m = dragging.value;
@@ -77,8 +84,9 @@ function onDrop(st: MemoStatus) {
           tabindex="0"
           @dragstart="onDragStart($event, m)"
           @dragend="onDragEnd"
-          @click="emit('edit', m)"
-          @keydown.enter="emit('edit', m)"
+          @click="emit('detail', m)"
+          @keydown.enter.self="emit('detail', m)"
+          @contextmenu.prevent="onMenu($event, m)"
         >
           <span class="pri" :class="m.priority" :title="'优先级 ' + PRIORITY_LABEL[m.priority]" />
           <div class="t">
@@ -87,12 +95,13 @@ function onDrop(st: MemoStatus) {
             <SyncWarn :memo="m" @retry="emit('retry', m)" />
           </div>
           <div class="meta">
+            <IdChip v-bind="idChip(m)" />
             <span v-if="m.project_name" class="proj" :class="{ off: !m.project_active }" :title="m.project_active ? '项目' : '项目（已停用）'">{{ m.project_name }}</span>
             <span class="chip" :class="{ req: m.type === 'requirement' }">{{ TYPE_LABEL[m.type] }}</span>
             <span v-if="whoText(m)" class="chip who">{{ whoText(m) }}</span>
             <AiQuestions :memo="m" @answered="emit('answered', $event)" />
             <ClaudeChip :memo="m" />
-            <MemoMenu :memo="m" />
+            <MemoMenu @open="(x, y) => emit('menu', m, x, y)" />
             <span class="due" :class="dueBadge(m).cls" :title="dueBadge(m).tip">{{ dueBadge(m).text }}</span>
           </div>
           <div v-if="tagList(m).length" class="tags">

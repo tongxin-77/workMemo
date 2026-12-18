@@ -145,7 +145,7 @@ pub struct Memo {
     pub sync_error: String,
     /// 回写失败待重试的动作（JSON），如 {"consumed":2}
     pub pending_writeback: Option<String>,
-    /// 同步条目的本地备注，同步不覆盖
+    /// 备注（Markdown，所有条目；同步条目的只存本地，同步不覆盖）
     pub local_note: String,
     /// 项目取自远端（弹窗中只读）
     pub project_remote: bool,
@@ -181,7 +181,7 @@ pub struct MemoInput {
     pub due_date: Option<String>,
     #[serde(default)]
     pub tags: String,
-    /// 本地备注；None = 不修改
+    /// 备注；None = 不修改
     #[serde(default)]
     pub local_note: Option<String>,
 }
@@ -433,11 +433,15 @@ fn where_clause(q: &ListQuery) -> Result<(String, Vec<Value>), String> {
     }
     if let Some(k) = opt(&q.keyword) {
         let p = like(k);
-        push(
-            "(m.title LIKE {} ESCAPE '\\' OR m.content LIKE {} ESCAPE '\\' OR pe.name LIKE {} ESCAPE '\\' OR pe.aliases LIKE {} ESCAPE '\\')",
-            vec![p.clone(), p.clone(), p.clone(), p],
-            &mut conds,
-        );
+        let mut cond = "(m.title LIKE {} ESCAPE '\\' OR m.content LIKE {} ESCAPE '\\' OR pe.name LIKE {} ESCAPE '\\' OR pe.aliases LIKE {} ESCAPE '\\'".to_string();
+        let mut vals = vec![p.clone(), p.clone(), p.clone(), p];
+        // “#123” 或纯数字：再按本地 id、外部 id（禅道任务/Bug 号）精确匹配
+        let n = k.strip_prefix('#').unwrap_or(k);
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            cond += " OR CAST(m.id AS TEXT) = {} OR m.external_id = {}";
+            vals.extend([n.to_string(), n.to_string()]);
+        }
+        push(&(cond + ")"), vals, &mut conds);
     }
 
     // 整数条件放在最后：上面的 push 闭包借用着 args
@@ -689,6 +693,10 @@ pub fn list_work_dirs(conn: &Connection) -> Result<Vec<String>, String> {
 pub fn delete_memo(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM memo WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    // 备注图片随条目删除（GUI、MCP、应用内 AI 都走这里；附件目录与数据库同级）
+    if let Some(root) = crate::attach::root_of_db(conn) {
+        crate::attach::remove_memo(&root, id);
+    }
     Ok(())
 }
 
@@ -1416,6 +1424,21 @@ mod tests {
     }
 
     #[test]
+    fn local_items_save_note() {
+        let c = conn();
+        let mut i = input("本地事项", "todo");
+        i.local_note = Some("# 备注\n- 第一条".into());
+        let m = create_memo(&c, &i).unwrap();
+        assert_eq!(m.local_note, "# 备注\n- 第一条", "新建时写入备注");
+        let mut e = input("本地事项", "doing");
+        e.local_note = Some("改过的备注".into());
+        assert_eq!(update_memo(&c, m.id, &e).unwrap().local_note, "改过的备注", "本地条目修改备注");
+        assert_eq!(update_memo(&c, m.id, &input("本地事项", "doing")).unwrap().local_note, "改过的备注", "缺省 = 不修改");
+        e.local_note = Some(String::new());
+        assert_eq!(update_memo(&c, m.id, &e).unwrap().local_note, "", "可清空");
+    }
+
+    #[test]
     fn set_status_sets_and_clears_completed_at() {
         let c = conn();
         let m = create_memo(&c, &input("事项", "todo")).unwrap();
@@ -1561,6 +1584,21 @@ mod tests {
         assert!(titles(&c, r#"{"keyword":"_"}"#).is_empty());
         // 注入字符串只是普通文本
         assert!(titles(&c, r#"{"keyword":"' OR 1=1 --"}"#).is_empty());
+    }
+
+    #[test]
+    fn filter_by_keyword_matches_ids() {
+        let c = conn();
+        seed(&c);
+        c.execute("UPDATE memo SET source = 'zentao', external_type = 'task', external_id = '5306' WHERE title = '整理资料清单'", [])
+            .unwrap();
+        // “#id” 与纯数字：本地 id 或外部 id 精确匹配
+        assert_eq!(titles(&c, r##"{"keyword":"#3"}"##), sorted(&["统计口径调整"]));
+        assert_eq!(titles(&c, r#"{"keyword":"5306"}"#), sorted(&["整理资料清单"]));
+        assert_eq!(titles(&c, r##"{"keyword":"#5306"}"##), sorted(&["整理资料清单"]));
+        // 不是子串匹配；数字仍照常匹配标题/内容
+        assert!(titles(&c, r#"{"keyword":"530"}"#).is_empty());
+        assert_eq!(titles(&c, r#"{"keyword":"100"}"#), sorted(&["统计口径调整"]));
     }
 
     #[test]

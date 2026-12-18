@@ -40,7 +40,7 @@ export function pushProblem(d: PushInput) {
 
 /** 推送后本地会怎样（弹窗底部说明） */
 export function pushNotes(m: Pick<Memo, "status" | "source">) {
-  const notes = ["建成后这条备忘转为禅道任务：标题、内容、截止以禅道为准，完成时自动回写；标签、本地备注、工作目录和 Claude 会话保留。"];
+  const notes = ["建成后这条备忘转为禅道任务：标题、内容、截止以禅道为准，完成时自动回写；标签、备注、工作目录和 Claude 会话保留。"];
   if (m.status === "doing") notes.push("本地是进行中，会同时在禅道中「开始」这个任务。");
   if (m.status === "done") notes.push("本地已完成，建成后接着填本次消耗工时，完成禅道任务。");
   if (m.source === "feishu") notes.push("飞书记录保持原样，之后不再同步到这条备忘。");

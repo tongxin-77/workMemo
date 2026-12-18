@@ -19,9 +19,10 @@ test("今日到期与筛选行状态取交集", () => {
   assert.equal(nav.buildQuery("today", { status: ["done"] }, T), null);
 });
 
-test("工作事项 / 需求 按类型筛选", () => {
-  assert.equal(nav.buildQuery("task", {}, T)!.type, "task");
-  assert.equal(nav.buildQuery("requirement", {}, T)!.type, "requirement");
+test("类型只由筛选行决定", () => {
+  assert.equal(nav.buildQuery("all", { type: "requirement" }, T)!.type, "requirement");
+  assert.equal(nav.buildQuery("today", { type: "task" }, T)!.type, "task");
+  assert.equal(nav.buildQuery("all", {}, T)!.type, null);
 });
 
 test("已完成 只取已完成状态", () => {
@@ -35,14 +36,14 @@ test("已完成导航下时间线显示全部已完成，不限近 7 天", () =>
 });
 
 test("点导航写入筛选行；筛选行改得与导航矛盾时导航回到全部", () => {
-  for (const s of ["all", "task", "requirement", "today", "questions", "done"] as const) {
+  for (const s of ["all", "today", "questions", "done"] as const) {
     const p = nav.scopePreset(s);
-    assert.ok(nav.scopeFits(s, p.type, p.status), s);
+    assert.equal(p.type, "", s);
+    assert.ok(nav.scopeFits(s, p.status), s);
   }
-  assert.ok(nav.scopeFits("today", "task", "doing"));
-  assert.ok(!nav.scopeFits("today", "", "done"));
-  assert.ok(!nav.scopeFits("task", "requirement", ""));
-  assert.ok(!nav.scopeFits("done", "", ""));
+  assert.ok(nav.scopeFits("today", "doing"));
+  assert.ok(!nav.scopeFits("today", "done"));
+  assert.ok(!nav.scopeFits("done", ""));
 });
 
 test("待确认 = 有 AI 追问的条目，可与筛选行（含项目）组合", () => {
@@ -52,5 +53,5 @@ test("待确认 = 有 AI 追问的条目，可与筛选行（含项目）组合"
   assert.equal(q.project_id, 3);
   assert.equal(nav.buildQuery("all", {}, T)!.has_questions, null);
   assert.deepEqual(nav.scopePreset("questions"), { type: "", status: "" });
-  assert.ok(nav.scopeFits("questions", "task", "done"));
+  assert.ok(nav.scopeFits("questions", "done"));
 });

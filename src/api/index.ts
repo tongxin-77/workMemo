@@ -17,7 +17,7 @@ export interface MemoInput {
   source_channel: string;
   due_date: string | null;
   tags: string;
-  /** 同步条目的本地备注；缺省 = 不修改 */
+  /** 备注（Markdown，所有条目；同步条目的只存本地、同步不覆盖）；缺省 = 不修改 */
   local_note?: string;
 }
 

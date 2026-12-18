@@ -3,15 +3,16 @@ import AiQuestions from "./AiQuestions.vue";
 import { computed, ref } from "vue";
 import { STATUS_LABEL, TYPE_LABEL, PRIORITY_LABEL, type Memo, type MemoStatus } from "../api";
 import { addDays, byDue, dueBadge, groupOf, md, tagList, weekday, weekEnd, whoText, type GroupKey } from "../utils/due";
-import { srcBadge } from "../utils/sync";
+import { idChip, srcBadge } from "../utils/sync";
 import { openExternal } from "../utils/hours";
 import SyncWarn from "./SyncWarn.vue";
 import ClaudeChip from "./ClaudeChip.vue";
 import MemoMenu from "./MemoMenu.vue";
+import IdChip from "./IdChip.vue";
 
 /** pending：AI 补全中的条目 id，暂列于顶部“刚刚添加”分组；allDone：已完成组不限近 7 天（左侧导航“已完成”） */
 const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[]; allDone?: boolean }>();
-const emit = defineEmits<{ edit: [Memo]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
+const emit = defineEmits<{ detail: [Memo]; menu: [Memo, number, number]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
 
 const GROUPS: [GroupKey | "new", string][] = [
   ["new", "刚刚添加"],
@@ -39,6 +40,13 @@ const groups = computed(() =>
     return { key, name, sub: sub(key), rows };
   }).filter((g) => g.rows.length),
 );
+
+/** 右键菜单；菜单键 / Shift+F10 触发时没有鼠标坐标，菜单放在行标题下方 */
+function onMenu(e: MouseEvent, m: Memo) {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  if (e.clientX || e.clientY) emit("menu", m, e.clientX, e.clientY);
+  else emit("menu", m, r.left + 40, r.bottom - 4);
+}
 
 // 勾选时先播放打勾动画再提交
 const checking = ref<number | null>(null);
@@ -75,8 +83,9 @@ function toggle(m: Memo) {
         class="row"
         :class="[m.status, { flash: flashId === m.id, checking: checking === m.id }]"
         tabindex="0"
-        @click="emit('edit', m)"
-        @keydown.enter.self="emit('edit', m)"
+        @click="emit('detail', m)"
+        @keydown.enter.self="emit('detail', m)"
+        @contextmenu.prevent="onMenu($event, m)"
       >
         <button
           class="chk"
@@ -92,6 +101,7 @@ function toggle(m: Memo) {
           <span class="title" :title="m.title">{{ m.title }}</span>
           <SyncWarn :memo="m" @retry="emit('retry', m)" />
           <span class="chips">
+            <IdChip v-bind="idChip(m)" />
             <span v-if="m.project_name" class="proj" :class="{ off: !m.project_active }" :title="m.project_active ? '项目' : '项目（已停用）'">{{ m.project_name }}</span>
             <span class="chip" :class="{ req: m.type === 'requirement' }">{{ TYPE_LABEL[m.type] }}</span>
             <span v-if="m.status === 'doing' || m.status === 'shelved'" class="chip" :class="'st-' + m.status">{{ STATUS_LABEL[m.status] }}</span>
@@ -99,11 +109,11 @@ function toggle(m: Memo) {
             <span v-for="t in tagList(m)" :key="t" class="chip tag">#{{ t }}</span>
             <AiQuestions :memo="m" @answered="emit('answered', $event)" />
             <ClaudeChip :memo="m" />
-            <MemoMenu :memo="m" />
+            <MemoMenu @open="(x, y) => emit('menu', m, x, y)" />
           </span>
         </div>
         <span class="due" :class="dueBadge(m).cls" :title="dueBadge(m).tip">{{ dueBadge(m).text }}</span>
-        <span class="acts">编辑</span>
+        <span class="acts">详情</span>
       </div>
       </template>
     </section>

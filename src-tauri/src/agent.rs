@@ -77,7 +77,7 @@ fn tools() -> Value {
     let memo_fields = |with_status: bool| {
         let mut p = json!({
             "title": s("标题，1~200 字"),
-            "content": s("详细内容，纯文本"),
+            "content": s("详细内容，支持 Markdown"),
             "type": ty,
             "priority": pri,
             "project": s("项目名称（清单内名称；新名称会新建；空字符串 = 清空）"),
@@ -85,6 +85,7 @@ fn tools() -> Value {
             "channel": s("沟通渠道，如 飞书、会议、口头、禅道、邮件"),
             "due_date": s("截止日期 YYYY-MM-DD；空字符串 = 清空"),
             "tags": s("标签，逗号分隔"),
+            "local_note": s("备注，支持 Markdown（同步条目的备注只存本地，同步不覆盖）"),
         });
         if with_status {
             p["status"] = st.clone();
@@ -218,7 +219,7 @@ pub(crate) struct Patch {
     channel: Option<String>,
     due_date: Option<Option<String>>,
     tags: Option<String>,
-    /// §17：本地备注（MCP 可改；Agent 工具未开放）
+    /// 备注（所有条目可改；同步条目的只存本地）
     local_note: Option<String>,
 }
 
@@ -542,7 +543,7 @@ const FIELDS: [(&str, &str); 11] = [
     ("due_date", "截止"),
     ("tags", "标签"),
     ("content", "内容"),
-    ("local_note", "本地备注"),
+    ("local_note", "备注"),
 ];
 
 pub(crate) fn label(field: &str, v: &str) -> String {

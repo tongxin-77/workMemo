@@ -18,6 +18,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::attach;
 use crate::commands::{self, Db};
 use crate::db::{self, DictInput, ListQuery, Memo};
 use crate::push::{self, PushInput};
@@ -37,7 +38,7 @@ pub const SERVER_NAME: &str = "workmemo";
 
 const INSTRUCTIONS: &str = "workMemo 备忘录：个人工作事项与需求（本机数据库，与 workMemo 窗口共用数据，写入后窗口约 2 秒内自动刷新）。\
 要点：1) 需要条目 id 时先用 memo_list / memo_get 查询，不要编造 id；项目、提出人用清单中的名称（dict_list）。\
-2) 从飞书/禅道同步来的条目（source 不是 local）标题、内容、截止（及取自远端的项目）以远端为准、不能修改；状态、优先级、标签、本地备注可改。\
+2) 从飞书/禅道同步来的条目（source 不是 local）标题、内容、截止（及取自远端的项目）以远端为准、不能修改；状态、优先级、标签、备注可改。\
 3) 删除、同步写入、推送到禅道、会回写飞书/禅道的完成、回写重试等操作需两步确认：第一次调用只返回预览和 confirm_token，\
 须把预览给用户看并得到同意，再用完全相同的参数加上 confirm_token 调用一次才执行；不要自行替用户确认。\
 4) 不提供应用内 AI（补全、整理、生成总结等）：写日报/周报请用 summary_data 取数据后自己总结；估工时用 memo_git_commits。\
@@ -314,7 +315,10 @@ impl Server {
     }
 
     fn memo_get(&self, a: &Map<String, Value>) -> ToolResult {
-        let m = db::get_memo(&*self.conn()?, req_i64(a, "id")?)?;
+        let conn = self.conn()?;
+        let m = db::get_memo(&conn, req_i64(a, "id")?)?;
+        // 备注中的图片以 att:<文件名> 引用；这里给出本机绝对路径，需要时可自行读取
+        let attachments = attach::root_of_db(&conn).map(|r| attach::paths(&r, m.id, &m.local_note)).unwrap_or_default();
         let mut read_only = Vec::new();
         if m.is_synced() {
             read_only.extend(["title", "content", "due_date"]);
@@ -322,7 +326,7 @@ impl Server {
                 read_only.push("project");
             }
         }
-        Ok(json!({"memo": m, "read_only_fields": read_only, "completing_writes_back": m.is_synced()}))
+        Ok(json!({"memo": m, "read_only_fields": read_only, "completing_writes_back": m.is_synced(), "attachments": attachments}))
     }
 
     fn memo_create(&self, a: &Map<String, Value>) -> ToolResult {
@@ -606,7 +610,7 @@ impl Server {
         let (draft, project) = push::validate(&input, &cfg)?;
         let mut effects = vec![
             format!("在禅道项目「{project}」的执行 #{} 下创建任务，指派给 {}", input.execution_id, cfg.account),
-            "本地条目转为禅道条目：之后标题、内容、截止以禅道为准，完成时自动回写禅道；标签、本地备注、工作目录、Claude 会话保留".to_string(),
+            "本地条目转为禅道条目：之后标题、内容、截止以禅道为准，完成时自动回写禅道；标签、备注、工作目录、Claude 会话保留".to_string(),
         ];
         match m.status.as_str() {
             "doing" => effects.push("本地是进行中：创建后随即在禅道中「开始」该任务".into()),
@@ -757,7 +761,7 @@ pub fn tools() -> Vec<Value> {
     let memo_fields = |with_status: bool| {
         let mut p = json!({
             "title": s("标题，1~200 字"),
-            "content": s("详细内容，纯文本"),
+            "content": s("详细内容，支持 Markdown"),
             "type": ty,
             "priority": pri,
             "project": s("项目名称（清单内名称；清单外的新名称会自动加入清单；空字符串 = 清空）"),
@@ -765,7 +769,7 @@ pub fn tools() -> Vec<Value> {
             "channel": s("沟通渠道，如 飞书、会议、口头、禅道、邮件"),
             "due_date": s("截止日期 YYYY-MM-DD；空字符串 = 清空"),
             "tags": s("标签，逗号分隔"),
-            "local_note": s("本地备注（同步条目自己的补充，同步不覆盖）"),
+            "local_note": s("备注，支持 Markdown（所有条目可写；同步条目的备注只存本地，同步不覆盖）"),
         });
         if with_status {
             p["status"] = st.clone();
@@ -807,7 +811,7 @@ pub fn tools() -> Vec<Value> {
             &[],
             Kind::Read,
         ),
-        tool("memo_get", "查看备忘", "按 id 取单条备忘的全部字段，并说明哪些字段只读（同步条目）。", json!({"id": id}), &["id"], Kind::Read),
+        tool("memo_get", "查看备忘", "按 id 取单条备忘的全部字段，并说明哪些字段只读（同步条目）。备注里的图片写作 ![image](att:<文件名>)，attachments 给出这些图片的本机绝对路径（不支持经 MCP 上传图片）。", json!({"id": id}), &["id"], Kind::Read),
         tool(
             "memo_create",
             "新建备忘",

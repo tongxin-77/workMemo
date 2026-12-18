@@ -1,21 +1,19 @@
 import type { ListQuery, MemoStatus, MemoType, QueryFilter } from "../api";
 
 /** 左侧导航（预设范围） */
-export type Scope = "all" | "task" | "requirement" | "today" | "questions" | "done";
+export type Scope = "all" | "today" | "questions" | "done";
 
 const OPEN: MemoStatus[] = ["todo", "doing"];
 
 /** 点左侧导航时写入筛选行的类型/状态（标签、关键字不动） */
 export function scopePreset(s: Scope): { type: "" | MemoType; status: string } {
-  if (s === "task" || s === "requirement") return { type: s, status: "" };
   if (s === "today") return { type: "", status: "open" };
   if (s === "done") return { type: "", status: "done" };
   return { type: "", status: "" };
 }
 
-/** 筛选行的类型/状态是否仍符合导航；不符合时导航回到“全部” */
-export function scopeFits(s: Scope, type: string, status: string): boolean {
-  if (s === "task" || s === "requirement") return type === s;
+/** 筛选行的状态是否仍符合导航；不符合时导航回到“全部” */
+export function scopeFits(s: Scope, status: string): boolean {
   if (s === "today") return ["open", "todo", "doing"].includes(status);
   if (s === "done") return status === "done";
   return true;
@@ -23,11 +21,7 @@ export function scopeFits(s: Scope, type: string, status: string): boolean {
 
 /** 左侧导航（预设范围）与筛选行（或 AI 查询条件）取交集；交集为空时返回 null，不查库 */
 export function buildQuery(scope: Scope, f: QueryFilter, today: string): ListQuery | null {
-  let type: MemoType | null = f.type ?? null;
-  if (scope === "task" || scope === "requirement") {
-    if (type && type !== scope) return null;
-    type = scope;
-  }
+  const type: MemoType | null = f.type ?? null;
   let status: MemoStatus[] | null = f.status?.length ? f.status : null;
   const dueFrom = f.due_from ?? null;
   let dueTo = f.due_to ?? null;

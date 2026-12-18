@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use tauri::State;
 
+use crate::attach;
 use crate::db::{self, DictInput, DictItem, ListQuery, ListResult, Memo, MemoInput, Settings, SettingsInput};
 use crate::sync::{self, Remotes};
 
@@ -23,8 +24,13 @@ pub fn get_memo(db: State<'_, Db>, id: i64) -> Result<Memo, String> {
 }
 
 #[tauri::command]
-pub fn create_memo(db: State<'_, Db>, memo: MemoInput) -> Result<Memo, String> {
-    db::create_memo(&*lock(&db)?, &memo)
+pub fn create_memo(app: tauri::AppHandle, db: State<'_, Db>, memo: MemoInput) -> Result<Memo, String> {
+    let m = db::create_memo(&*lock(&db)?, &memo)?;
+    // 新建前插入的备注图片暂存在 attachments/_tmp，有了 id 后移入 attachments/<id>/
+    if let Ok(root) = attach::root_of_app(&app) {
+        attach::claim(&root, m.id, &m.local_note);
+    }
+    Ok(m)
 }
 
 /// 第 5 步：本地改为已完成的同步条目随即回写（13.4）；禅道任务带本次消耗工时。
@@ -46,13 +52,18 @@ pub(crate) async fn after_change(db: &Db, id: i64, consumed_hours: Option<f64>, 
 
 #[tauri::command]
 pub async fn update_memo(
+    app: tauri::AppHandle,
     db: State<'_, Db>,
     id: i64,
     memo: MemoInput,
     consumed_hours: Option<f64>,
     finish_comment: Option<String>,
 ) -> Result<Memo, String> {
-    db::update_memo(&*lock(&db)?, id, &memo)?;
+    let m = db::update_memo(&*lock(&db)?, id, &memo)?;
+    // 改了备注：删掉不再引用的图片（只限本条目的附件目录）
+    if let (Some(_), Ok(root)) = (&memo.local_note, attach::root_of_app(&app)) {
+        attach::prune(&root, id, &m.local_note);
+    }
     after_change(&db, id, consumed_hours, finish_comment).await
 }
 

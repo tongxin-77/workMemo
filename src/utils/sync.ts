@@ -45,3 +45,24 @@ export function srcBadge(m: Pick<Memo, "source" | "external_type" | "external_id
   }
   return null;
 }
+
+type IdFields = Pick<Memo, "id" | "source" | "external_type" | "external_id">;
+
+/** 列表/看板的 ID 小标：禅道条目显示禅道号（Bug 加前缀，便于提交信息里写 #号），本地与飞书条目显示本地 id */
+export function idChip(m: IdFields) {
+  if (m.source === "zentao" && m.external_id) {
+    const bug = m.external_type === "bug";
+    return { text: bug ? `Bug#${m.external_id}` : `#${m.external_id}`, tip: `点击复制禅道${bug ? " Bug " : "任务"}号` };
+  }
+  return { text: `#${m.id}`, tip: "点击复制本地 ID" };
+}
+
+/** 编辑弹窗列出全部适用的 ID；飞书 external_id 为 app_token/table_id/record_id，只取记录 id */
+export function memoIds(m: IdFields) {
+  const out = [{ label: "本地 ID", text: `#${m.id}` }];
+  if (m.source === "zentao" && m.external_id) {
+    out.push({ label: m.external_type === "bug" ? "禅道 Bug" : "禅道任务", text: `#${m.external_id}` });
+  }
+  if (m.source === "feishu" && m.external_id) out.push({ label: "飞书记录", text: m.external_id.split("/").pop()! });
+  return out;
+}

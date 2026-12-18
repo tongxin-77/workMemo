@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
+import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import AiQuestions from "./AiQuestions.vue";
 import DictSelect from "./DictSelect.vue";
 import {
@@ -21,7 +23,9 @@ import {
   type MemoInput,
 } from "../api";
 import { afterDone, askHours, openExternal, type Finish } from "../utils/hours";
-import { srcBadge } from "../utils/sync";
+import { memoIds, srcBadge } from "../utils/sync";
+import IdChip from "./IdChip.vue";
+import MdView from "./MdView.vue";
 import SyncWarn from "./SyncWarn.vue";
 import ClaudeLink from "./ClaudeLink.vue";
 import WorkDirField from "./WorkDirField.vue";
@@ -71,10 +75,90 @@ function onAnswered(m: Memo) {
   emit("answered");
 }
 
-// 第 5 步（13.3）：同步条目的标题、内容、截止以远端为准，只读；项目取自远端时也只读；本地备注只对同步条目显示
+// 第 5 步（13.3）：同步条目的标题、内容、截止以远端为准，只读；项目取自远端时也只读
 const synced = computed(() => !!props.memo && props.memo.source !== "local");
 const src = computed(() => (props.memo ? SOURCE_LABEL[props.memo.source] : ""));
+// 备注（local_note）：所有条目都有，Markdown；同步条目的备注只存本地、同步不覆盖
 const localNote = ref("");
+const notePreview = ref(false);
+const noteEl = ref<HTMLTextAreaElement>();
+
+// 备注图片：存到 attachments/<条目 id>/（新建时先放 _tmp，新建成功后由后端移入），备注里写 ![image](att:<文件名>)
+const attDir = computed(() => (props.memo ? String(props.memo.id) : "_tmp"));
+const IMG_EXTS = ["png", "jpg", "jpeg", "gif", "webp"];
+const MAX_MB = 10;
+const uploading = ref(0);
+const dropping = ref(false);
+let seq = 0;
+
+/** 在光标处插入占位文字，返回替换函数（text 为 null 时删掉占位） */
+function placeholder() {
+  const ph = `![上传中…](uploading-${++seq})`;
+  const el = noteEl.value;
+  const v = localNote.value;
+  const at = el && !notePreview.value ? el.selectionEnd : v.length;
+  const pre = at > 0 && v[at - 1] !== "\n" ? "\n" : "";
+  const post = at < v.length && v[at] !== "\n" ? "\n" : "";
+  localNote.value = v.slice(0, at) + pre + ph + post + v.slice(at);
+  notePreview.value = false;
+  nextTick(() => el?.setSelectionRange(at + pre.length + ph.length, at + pre.length + ph.length));
+  return (text: string | null) => (localNote.value = localNote.value.replace(ph, text ?? ""));
+}
+
+async function addImage(save: () => Promise<string>) {
+  const done = placeholder();
+  uploading.value++;
+  try {
+    done(`![image](att:${await save()})`);
+  } catch (e) {
+    done(null);
+    ElMessage.error(String(e));
+  } finally {
+    uploading.value--;
+  }
+}
+
+/** 粘贴 / 拖入的图片文件：先在前端挡掉格式与大小不对的，后端还会再校验文件头 */
+function addFiles(files: File[]) {
+  for (const f of files) {
+    const ext = f.type === "image/jpeg" ? "jpg" : (f.type.startsWith("image/") ? f.type.slice(6) : f.name.split(".").pop() ?? "").toLowerCase();
+    if (!IMG_EXTS.includes(ext)) {
+      ElMessage.error(`「${f.name || "剪贴板内容"}」不是支持的图片（png / jpg / gif / webp）`);
+      continue;
+    }
+    if (f.size > MAX_MB * 1024 * 1024) {
+      ElMessage.error(`「${f.name || "图片"}」超过 ${MAX_MB} MB，请压缩后再插入`);
+      continue;
+    }
+    addImage(async () => invoke<string>("attachment_save", new Uint8Array(await f.arrayBuffer()), { headers: { "x-dir": attDir.value, "x-ext": ext } }));
+  }
+}
+
+function onNotePaste(e: ClipboardEvent) {
+  const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/"));
+  if (!files.length) return;
+  e.preventDefault();
+  addFiles(files);
+}
+const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
+function onNoteDragOver(e: DragEvent) {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dropping.value = true;
+}
+function onNoteDrop(e: DragEvent) {
+  dropping.value = false;
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  noteEl.value?.focus();
+  addFiles([...(e.dataTransfer?.files ?? [])]);
+}
+
+async function pickImages() {
+  const picked = await openDialog({ multiple: true, title: "插入图片", filters: [{ name: "图片", extensions: IMG_EXTS }] });
+  for (const path of [picked ?? []].flat()) addImage(() => invoke<string>("attachment_import", { dir: attDir.value, path }));
+}
+const contentPreview = ref(false);
 
 // 新建时从“待处理”出发；编辑时按流转规则给出可选项
 const statusOptions = computed(() => (props.memo ? NEXT_STATUS[props.memo.status] : NEXT_STATUS.todo));
@@ -106,6 +190,7 @@ async function openRefine() {
 }
 function applyRefine() {
   form.content = refine.text;
+  contentPreview.value = false;
   refine.open = false;
   ElMessage.success("已替换内容，记得保存");
 }
@@ -124,6 +209,8 @@ watch(
     Object.assign(form, empty(), m ? pick(m) : {});
     asked.value = m;
     localNote.value = m?.local_note ?? "";
+    notePreview.value = false;
+    contentPreview.value = false;
     tags.value = form.tags.split(",").map((t) => t.trim()).filter(Boolean);
     tagInput.value = "";
     titleBad.value = false;
@@ -157,6 +244,7 @@ function onTagBackspace() {
 }
 
 async function save() {
+  if (uploading.value) return ElMessage.warning("图片还在保存，请稍候");
   if (!form.title.trim()) {
     titleBad.value = true;
     titleEl.value?.focus();
@@ -167,7 +255,7 @@ async function save() {
     data.person_id = null;
     data.source_channel = "";
   }
-  if (synced.value) data.local_note = localNote.value;
+  data.local_note = localNote.value;
   // 第 5 步：同步的禅道任务在这里改为已完成，先问本次消耗工时；取消则不保存
   let fin: Finish | undefined;
   const finishing = !!props.memo && props.memo.status !== "done" && data.status === "done";
@@ -238,6 +326,9 @@ const meta = computed(() => {
       <div class="dlg">
         <header>
           <h2 id="dlgTitle">{{ memo ? "编辑备忘" : "新建备忘" }}</h2>
+          <span v-if="memo" class="ids">
+            <IdChip v-for="d in memoIds(memo)" :key="d.label" :label="d.label" :text="d.text" :tip="`点击复制${d.label} ${d.text}`" />
+          </span>
           <span v-if="aiFrom" class="ai-note" :title="aiFrom">已从「{{ aiFrom }}」自动补全，可直接修改</span>
           <button class="x" aria-label="关闭" @click="close">✕</button>
         </header>
@@ -246,7 +337,7 @@ const meta = computed(() => {
           <div v-if="memo && synced" class="synced">
             <button class="src" :class="srcBadge(memo)!.cls" :title="srcBadge(memo)!.tip" @click="openExternal(memo.external_url)">{{ src }}</button>
             <span>
-              标题、内容、截止时间{{ memo.project_remote ? "、项目" : "" }}以{{ src }}为准，下次同步会覆盖；状态、优先级、标签和本地备注可以改。
+              标题、内容、截止时间{{ memo.project_remote ? "、项目" : "" }}以{{ src }}为准，下次同步会覆盖；状态、优先级、标签和备注可以改。
               <span v-if="memo.sync_error" class="sync-err"><SyncWarn :memo="memo" /> {{ memo.sync_error }}</span>
             </span>
           </div>
@@ -341,23 +432,48 @@ const meta = computed(() => {
 
             <div class="content-label">
               <label for="fBody">内容</label>
+              <div class="seg-mini" role="group" aria-label="内容显示方式">
+                <button type="button" :aria-pressed="!contentPreview" @click="contentPreview = false">编辑</button>
+                <button type="button" :aria-pressed="contentPreview" @click="contentPreview = true">预览</button>
+              </div>
               <button
                 class="refine"
                 type="button"
                 :disabled="synced || !ai.configured || !refineSource || refine.busy"
-                :title="synced ? '同步条目的内容只读，补充请写在本地备注' : ai.configured ? '整理成 背景 / 目标 / 需求描述 / 验收标准' : 'AI 未配置'"
+                :title="synced ? '同步条目的内容只读，补充请写在备注' : ai.configured ? '整理成 背景 / 目标 / 需求描述 / 验收标准' : 'AI 未配置'"
                 @click="openRefine"
               >
                 ✨ AI 整理
               </button>
               <button v-if="!ai.configured" type="button" class="link" @click="emit('settings')">去设置</button>
             </div>
-            <textarea id="fBody" v-model="form.content" class="field full" :class="{ filled: filled(form.content) }" :readonly="synced" :title="synced ? `以${src}为准，只读` : undefined" />
+            <textarea v-if="!contentPreview" id="fBody" v-model="form.content" class="field full" :class="{ filled: filled(form.content) }" :readonly="synced" :title="synced ? `以${src}为准，只读` : undefined" />
+            <div v-else class="full note-pv"><MdView :src="form.content" empty="没有内容" /></div>
 
-            <template v-if="synced">
-              <label for="fLocal">本地备注</label>
-              <textarea id="fLocal" v-model="localNote" class="field full note" placeholder="自己的补充写这里，同步不会覆盖" />
-            </template>
+            <div class="content-label">
+              <label for="fLocal">备注</label>
+              <div class="seg-mini" role="group" aria-label="备注显示方式">
+                <button type="button" :aria-pressed="!notePreview" @click="notePreview = false">编辑</button>
+                <button type="button" :aria-pressed="notePreview" @click="notePreview = true">预览</button>
+              </div>
+              <button class="refine" type="button" title="png / jpg / gif / webp，单张不超过 10 MB；也可以直接粘贴或拖入" @click="pickImages">插入图片</button>
+            </div>
+            <div class="full">
+              <textarea
+                v-if="!notePreview"
+                id="fLocal"
+                ref="noteEl"
+                v-model="localNote"
+                class="field note"
+                :class="{ drop: dropping }"
+                :placeholder="synced ? '自己的补充写这里，只存本地，同步不会覆盖；支持 Markdown，可粘贴或拖入图片' : '支持 Markdown：# 标题、- 列表、- [ ] 待办、`代码`、[链接](https://…)；可粘贴或拖入图片'"
+                @paste="onNotePaste"
+                @dragover="onNoteDragOver"
+                @dragleave="dropping = false"
+                @drop="onNoteDrop"
+              />
+              <div v-else class="note-pv"><MdView :src="localNote" :att-dir="attDir" empty="没有备注" /></div>
+            </div>
           </div>
         </div>
         <footer>
@@ -407,6 +523,7 @@ const meta = computed(() => {
 .mask-enter-from .dlg { transform: translateY(8px) scale(0.985); }
 header { display: flex; align-items: center; gap: 10px; padding: 18px 24px 6px; }
 h2 { font: 600 17px var(--font-d); }
+.ids { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .x { margin-left: auto; width: 30px; height: 30px; border-radius: 8px; color: var(--ink-3); flex: none; }
 .x:hover { background: rgba(var(--c-ink), 0.06); color: var(--ink); }
 .bd { padding: 12px 24px 8px; overflow: auto; }
@@ -447,7 +564,12 @@ footer .left { margin-right: auto; font-size: 12px; color: var(--ink-3); }
 .field[readonly] { background: rgba(var(--c-ink), 0.035); color: var(--ink-2); cursor: default; border-style: dashed; }
 .field[readonly]:hover { border-color: rgba(var(--c-ink), 0.14); }
 .field[readonly]:focus { border-color: rgba(var(--c-ink), 0.2); box-shadow: none; }
-textarea.note { height: 64px; }
+textarea.note { width: 100%; height: 92px; }
+textarea.note.drop { border-color: var(--accent); border-style: dashed; background: var(--accent-soft); }
+.note-pv { height: 92px; overflow: auto; padding: 8px 10px; border-radius: var(--r-sm); border: 1px dashed rgba(var(--c-ink), 0.14); background: rgba(var(--c-ink), 0.025); scrollbar-width: thin; }
+.seg-mini { display: flex; padding: 2px; border-radius: var(--r-pill); background: rgba(var(--c-ink), 0.06); }
+.seg-mini button { font-size: 11px; line-height: 18px; padding: 0 5px; white-space: nowrap; border-radius: var(--r-pill); color: var(--ink-3); }
+.seg-mini button[aria-pressed="true"] { background: var(--seg-on); color: var(--accent); box-shadow: 0 1px 2px rgba(var(--c-shadow), 0.15); }
 .cl-hint { font-size: 12.5px; color: var(--ink-3); }
 .dlg.wide { width: 760px; }
 .cmp { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }

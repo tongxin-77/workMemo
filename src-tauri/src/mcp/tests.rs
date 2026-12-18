@@ -315,6 +315,10 @@ fn memo_question_dict_summary_and_local_tools() {
     assert_eq!((m["memo"]["project_name"].clone(), m["memo"]["person_name"].clone()), (json!("演示项目甲"), json!("张三")));
     assert!(fail(&s, "memo_create", json!({"title": "x", "type": "bug"})).contains("只能是"));
     let id2 = new_id(&ok(&s, "memo_create", json!({"title": "周会纪要", "status": "done"})));
+    // 本地条目新建时也可带备注（Markdown 原样保存）
+    let n = ok(&s, "memo_create", json!({"title": "带备注的事项", "local_note": "- [ ] 问李四"}));
+    assert_eq!(n["memo"]["local_note"], "- [ ] 问李四");
+    db::delete_memo(&s.conn().unwrap(), new_id(&n)).unwrap();
 
     // 查询：项目名 / 提出人 / 状态 / 完成日期 / 无项目 / 分页
     let today = db::today(&s.conn().unwrap()).unwrap().0;
@@ -334,7 +338,7 @@ fn memo_question_dict_summary_and_local_tools() {
     // 本地条目的修改与改状态直接执行
     let u = ok(&s, "memo_update", json!({"id": id, "title": "导出报表加两列", "priority": "high", "local_note": "问财务"}));
     assert_eq!((u["memo"]["title"].clone(), u["memo"]["local_note"].clone()), (json!("导出报表加两列"), json!("问财务")));
-    assert!(u["changes"].as_array().unwrap().iter().any(|c| c["field"] == "本地备注"));
+    assert!(u["changes"].as_array().unwrap().iter().any(|c| c["field"] == "备注"));
     assert_eq!(ok(&s, "memo_set_status", json!({"id": id, "status": "doing"}))["memo"]["status"], "doing");
 
     // AI 追问：列出、回答（新名称加入清单）、忽略
@@ -765,4 +769,25 @@ fn registration_helpers() {
     assert_eq!(conf["identifier"], APP_ID);
     let p = default_db_path().unwrap();
     assert_eq!(p, PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(APP_ID).join("workmemo.db"));
+}
+
+// ---------------------------------------------------------------- 备注图片附件
+
+#[test]
+fn memo_get_lists_attachment_paths_and_delete_removes_folder() {
+    let dir = std::env::temp_dir().join(format!("wm-mcp-att-{}", claude::new_uuid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = Server::new(dir.join("workmemo.db"));
+    let id = new_id(&ok(&s, "memo_create", json!({"title": "带图"})));
+    let att = dir.join("attachments").join(id.to_string());
+    std::fs::create_dir_all(&att).unwrap();
+    std::fs::write(att.join("a1.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let note = "看图 ![image](att:a1.png) ![image](att:gone.png)";
+    ok(&s, "memo_update", json!({"id": id, "local_note": note}));
+    let g = ok(&s, "memo_get", json!({"id": id}));
+    assert_eq!(g["memo"]["local_note"], note, "备注原样返回");
+    assert_eq!(g["attachments"], json!([att.join("a1.png").to_string_lossy()]), "只列出存在的文件");
+    confirm(&s, "memo_delete", json!({"id": id}));
+    assert!(!att.exists(), "删除条目连同附件目录");
+    assert!(dir.join("workmemo.db").exists());
 }

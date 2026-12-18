@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import MemoDialog from "../components/MemoDialog.vue";
+import MemoDetail from "../components/MemoDetail.vue";
+import MemoCtxMenu from "../components/MemoCtxMenu.vue";
 import TimelineView from "../components/TimelineView.vue";
 import BoardView from "../components/BoardView.vue";
 import SummaryDialog from "../components/SummaryDialog.vue";
@@ -37,6 +39,7 @@ import {
   type QueryFilter,
   type SummaryKind,
   createMemo,
+  deleteMemo,
   listMemos,
   listTags,
   setMemoStatus,
@@ -117,9 +120,9 @@ async function load() {
 }
 
 let kwTimer: number | undefined;
-// 筛选行的类型/状态改得与导航矛盾时，导航回到“全部”（先于下面的 load 执行，只查一次库）
-watch([() => filters.type, () => filters.status], ([t, st]) => {
-  if (!scopeFits(scope.value, t, st)) scope.value = "all";
+// 筛选行的状态改得与导航矛盾时，导航回到“全部”（先于下面的 load 执行，只查一次库）
+watch(() => filters.status, (st) => {
+  if (!scopeFits(scope.value, st)) scope.value = "all";
 });
 watch([scope, () => filters.type, () => filters.status, () => filters.project, () => filters.tag], load);
 
@@ -241,6 +244,35 @@ async function openEdit(m: Memo, original: string | null = null) {
   editing.value = m;
   aiFrom.value = original;
   dialogVisible.value = true;
+}
+
+// 查看详情（点行 / 卡片）：按 id 取最新数据，列表刷新后随之更新；条目已删除则关闭
+const detailId = ref<number | null>(null);
+const detailMemo = computed(() => (detailId.value == null ? null : all.value.find((m) => m.id === detailId.value) ?? null));
+const openDetail = (m: Memo) => (detailId.value = m.id);
+
+// 右键 / ⋯ / 菜单键打开的操作菜单（全局一个）
+const ctx = reactive({ memo: null as Memo | null, x: 0, y: 0 });
+const openMenu = (m: Memo, x: number, y: number) => Object.assign(ctx, { memo: m, x, y });
+
+async function removeMemo(m: Memo) {
+  try {
+    await ElMessageBox.confirm(`确定删除“${m.title}”？删除后无法恢复。`, "删除备忘", {
+      type: "warning",
+      confirmButtonText: "删除",
+      cancelButtonText: "取消",
+      confirmButtonClass: "el-button--danger",
+    });
+  } catch {
+    return;
+  }
+  try {
+    await deleteMemo(m.id);
+    ElMessage.success("已删除");
+    await load();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
 }
 
 // 从编辑弹窗点“去设置”时不关弹窗（保留未保存的修改），抽屉叠在上面
@@ -429,8 +461,6 @@ onBeforeUnmount(() => {
 
 const SCOPES: { key: Scope; label: string; icon: string }[] = [
   { key: "all", label: "全部", icon: '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>' },
-  { key: "task", label: "工作事项", icon: '<rect x="4" y="5" width="16" height="15" rx="3"/><path d="M8 3v4M16 3v4M8 12l2.5 2.5L16 9"/>' },
-  { key: "requirement", label: "需求", icon: '<path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 12h7M9 16h5"/>' },
   { key: "today", label: "今日到期", icon: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>' },
   { key: "questions", label: "待确认", icon: '<path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><path d="M10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 14.4v.1"/>' },
   { key: "done", label: "已完成", icon: '<circle cx="12" cy="12" r="8"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>' },
@@ -564,7 +594,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
         </select>
         <label class="search">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="M20 20l-4-4" /></svg>
-          <input v-model="filters.keyword" placeholder="搜索标题、内容、提出人" aria-label="关键字" />
+          <input v-model="filters.keyword" placeholder="搜索标题、内容、提出人或 #ID" aria-label="关键字" />
         </label>
         </template>
       </div>
@@ -579,7 +609,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
 
       <div class="content">
         <div v-if="view === 'timeline'" class="tl">
-          <TimelineView :list="list" :flash-id="flashId" :pending="pending" :all-done="scope === 'done'" @edit="openEdit" @status="changeStatus" @answered="load" @retry="retryWriteback" />
+          <TimelineView :list="list" :flash-id="flashId" :pending="pending" :all-done="scope === 'done'" @detail="openDetail" @menu="openMenu" @status="changeStatus" @answered="load" @retry="retryWriteback" />
           <aside class="side">
             <div class="card-g big">
               <h3>今天 · {{ headDate }}</h3>
@@ -603,14 +633,14 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
             </div>
           </aside>
         </div>
-        <BoardView v-else :list="list" :flash-id="flashId" :pending="pending" @edit="openEdit" @status="changeStatus" @answered="load" @retry="retryWriteback" />
+        <BoardView v-else :list="list" :flash-id="flashId" :pending="pending" @detail="openDetail" @menu="openMenu" @status="changeStatus" @answered="load" @retry="retryWriteback" />
       </div>
 
       <footer class="foot">
         <span>显示 {{ list.length }} 条 / 共 {{ all.length }} 条</span>
         <!-- 看板没有右侧今天卡片，日期与未完成数放在底栏 -->
         <span v-if="view === 'board'">{{ headDate }} · {{ stats.open }} 项未完成</span>
-        <span class="right">{{ view === "timeline" ? "点条目编辑 · 圆圈勾选即完成" : "拖动卡片切换状态 · 点卡片编辑" }}</span>
+        <span class="right">{{ view === "timeline" ? "点条目看详情 · 右键更多操作 · 圆圈勾选即完成" : "拖动卡片切换状态 · 点卡片看详情 · 右键更多操作" }}</span>
       </footer>
     </section>
 
@@ -618,6 +648,8 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
 
     <button class="toast" :class="{ show: toast.show, link: !!toast.cb }" tabindex="-1" @click="onToast">{{ toast.text }}</button>
 
+    <MemoDetail :memo="detailMemo" @close="detailId = null" @edit="openEdit" @status="changeStatus" @delete="removeMemo" @retry="retryWriteback" />
+    <MemoCtxMenu :memo="ctx.memo" :x="ctx.x" :y="ctx.y" @close="ctx.memo = null" @detail="openDetail" @edit="openEdit" @status="changeStatus" @delete="removeMemo" />
     <MemoDialog
       v-model="dialogVisible"
       :memo="editing"

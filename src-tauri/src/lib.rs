@@ -1,5 +1,6 @@
 mod agent;
 mod ai;
+mod attach;
 mod claude;
 mod commands;
 mod db;
@@ -148,10 +149,17 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
+        // 备注图片：<img src="http://wmatt.localhost/<目录>/<文件名>">，只服务 attachments 下的合法路径
+        .register_uri_scheme_protocol("wmatt", |ctx, req| match attach::root_of_app(ctx.app_handle()) {
+            Ok(root) => attach::serve(&root, req.uri().path()),
+            Err(_) => attach::serve(std::path::Path::new(""), "/"),
+        })
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(&dir.join("workmemo.db"))?;
+            // 上次没保存就关掉的新建弹窗留下的暂存图片：启动时没有打开的弹窗，直接清空
+            let _ = std::fs::remove_dir_all(dir.join("attachments").join(attach::TMP));
             app.manage::<commands::Db>(Mutex::new(conn));
             app.manage::<agent::Agent>(Mutex::default());
             app.manage(sync::PendingPlan::default());
@@ -206,6 +214,9 @@ pub fn run() {
             prefill::ai_prefill_finish,
             push::zentao_push_options,
             push::zentao_push,
+            attach::attachment_save,
+            attach::attachment_import,
+            attach::attachment_open,
             mcp::mcp_status,
             mcp::mcp_register,
             mcp::mcp_unregister,
