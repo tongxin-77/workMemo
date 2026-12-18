@@ -48,7 +48,7 @@ import {
   type MemoType,
 } from "../api";
 import { isOpen, md, today, weekday } from "../utils/due";
-import { buildQuery, scopeFits, scopePreset, type Scope } from "../utils/scope";
+import { buildQuery, onlyDone, scopeFits, scopePreset, type Scope } from "../utils/scope";
 import { nextMode, THEME_LABEL } from "../utils/theme";
 import { theme } from "../theme";
 
@@ -463,7 +463,6 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
   { key: "all", label: "全部", icon: '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>' },
   { key: "today", label: "今日到期", icon: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>' },
   { key: "questions", label: "待确认", icon: '<path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><path d="M10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 14.4v.1"/>' },
-  { key: "done", label: "已完成", icon: '<circle cx="12" cy="12" r="8"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>' },
 ];
 </script>
 
@@ -609,7 +608,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
 
       <div class="content">
         <div v-if="view === 'timeline'" class="tl">
-          <TimelineView :list="list" :flash-id="flashId" :pending="pending" :all-done="scope === 'done'" @detail="openDetail" @menu="openMenu" @status="changeStatus" @answered="load" @retry="retryWriteback" />
+          <TimelineView :list="list" :flash-id="flashId" :pending="pending" :all-done="onlyDone(currentFilter())" @detail="openDetail" @menu="openMenu" @status="changeStatus" @answered="load" @retry="retryWriteback" />
           <aside class="side">
             <div class="card-g big">
               <h3>今天 · {{ headDate }}</h3>

@@ -25,25 +25,24 @@ test("类型只由筛选行决定", () => {
   assert.equal(nav.buildQuery("all", {}, T)!.type, null);
 });
 
-test("已完成 只取已完成状态", () => {
-  assert.deepEqual(nav.buildQuery("done", {}, T)!.status, ["done"]);
-});
-
-test("已完成导航下时间线显示全部已完成，不限近 7 天", () => {
+test("状态筛选为已完成时时间线显示全部已完成，不限近 7 天", () => {
+  assert.ok(nav.onlyDone({ status: ["done"] }));
+  assert.ok(!nav.onlyDone({}));
+  assert.ok(!nav.onlyDone({ status: ["todo", "done"] }));
+  assert.deepEqual(nav.buildQuery("all", { status: ["done"] }, T)!.status, ["done"]);
   const old = { status: "done", completed_at: `${addDays(-30)} 10:00:00`, due_date: null } as Memo;
   assert.equal(groupOf(old), null); // 默认仍只看近 7 天
   assert.equal(groupOf(old, true), "done");
 });
 
 test("点导航写入筛选行；筛选行改得与导航矛盾时导航回到全部", () => {
-  for (const s of ["all", "today", "questions", "done"] as const) {
+  for (const s of ["all", "today", "questions"] as const) {
     const p = nav.scopePreset(s);
     assert.equal(p.type, "", s);
     assert.ok(nav.scopeFits(s, p.status), s);
   }
   assert.ok(nav.scopeFits("today", "doing"));
   assert.ok(!nav.scopeFits("today", "done"));
-  assert.ok(!nav.scopeFits("done", ""));
 });
 
 test("待确认 = 有 AI 追问的条目，可与筛选行（含项目）组合", () => {

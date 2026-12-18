@@ -10,7 +10,7 @@ import ClaudeChip from "./ClaudeChip.vue";
 import MemoMenu from "./MemoMenu.vue";
 import IdChip from "./IdChip.vue";
 
-/** pending：AI 补全中的条目 id，暂列于顶部“刚刚添加”分组；allDone：已完成组不限近 7 天（左侧导航“已完成”） */
+/** pending：AI 补全中的条目 id，暂列于顶部“刚刚添加”分组；allDone：已完成组不限近 7 天（状态筛选为“已完成”） */
 const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[]; allDone?: boolean }>();
 const emit = defineEmits<{ detail: [Memo]; menu: [Memo, number, number]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
 

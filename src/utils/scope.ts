@@ -1,22 +1,25 @@
 import type { ListQuery, MemoStatus, MemoType, QueryFilter } from "../api";
 
 /** 左侧导航（预设范围） */
-export type Scope = "all" | "today" | "questions" | "done";
+export type Scope = "all" | "today" | "questions";
 
 const OPEN: MemoStatus[] = ["todo", "doing"];
 
 /** 点左侧导航时写入筛选行的类型/状态（标签、关键字不动） */
 export function scopePreset(s: Scope): { type: "" | MemoType; status: string } {
   if (s === "today") return { type: "", status: "open" };
-  if (s === "done") return { type: "", status: "done" };
   return { type: "", status: "" };
 }
 
 /** 筛选行的状态是否仍符合导航；不符合时导航回到“全部” */
 export function scopeFits(s: Scope, status: string): boolean {
   if (s === "today") return ["open", "todo", "doing"].includes(status);
-  if (s === "done") return status === "done";
   return true;
+}
+
+/** 状态筛选只选了“已完成”时，时间线的已完成组显示全部，不限近 7 天 */
+export function onlyDone(f: QueryFilter): boolean {
+  return f.status?.length === 1 && f.status[0] === "done";
 }
 
 /** 左侧导航（预设范围）与筛选行（或 AI 查询条件）取交集；交集为空时返回 null，不查库 */
@@ -30,8 +33,6 @@ export function buildQuery(scope: Scope, f: QueryFilter, today: string): ListQue
     if (dueFrom && dueFrom > today) return null;
     if (!dueTo || dueTo > today) dueTo = today;
     status = (status ?? OPEN).filter((s) => OPEN.includes(s));
-  } else if (scope === "done") {
-    status = (status ?? ["done"]).filter((s) => s === "done");
   }
   if (status && !status.length) return null;
   return {
