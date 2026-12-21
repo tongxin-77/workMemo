@@ -146,6 +146,8 @@ const mcpLine = computed(() => {
 });
 
 /** 会议转写模型：下载 / 手动导入（即时生效，不经过“保存”） */
+// 会议记录功能完成前先隐藏该区块
+const SHOW_MEETING_MODELS = false;
 const mdl = reactive({ status: null as ModelStatus | null, busy: false, msg: "", bad: false, progress: null as ModelProgress | null });
 async function loadModels() {
   try {
@@ -589,7 +591,7 @@ const MAP: [keyof FeishuTable, string, string][] = [
           </section>
 
           <!-- 会议转写模型：即时生效，不经过“保存” -->
-          <section class="sec">
+          <section v-if="SHOW_MEETING_MODELS" class="sec">
             <div class="sec-h">
               <h3>会议转写模型</h3>
               <span class="help">本地语音转写与区分说话人，音频不出本机</span>
