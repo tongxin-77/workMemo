@@ -95,8 +95,44 @@ CREATE INDEX IF NOT EXISTS idx_memo_sort_key ON memo(sort_key);
 PRAGMA user_version = 4;
 ";
 
+/// 迁移：user_version 4 → 5（会议记录）：会议、说话人、转写片段；删除会议时说话人与片段随外键级联删除
+const MIGRATION_5: &str = "
+CREATE TABLE IF NOT EXISTS meeting (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  title       TEXT    NOT NULL,
+  project_id  INTEGER REFERENCES project(id) ON DELETE SET NULL,
+  started_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  ended_at    TEXT,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  audio_file  TEXT    NOT NULL DEFAULT '',
+  status      TEXT    NOT NULL DEFAULT 'recording'
+                      CHECK (status IN ('recording', 'processing', 'done', 'failed')),
+  summary     TEXT,
+  todos_json  TEXT,
+  created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+CREATE TABLE IF NOT EXISTS meeting_speaker (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  meeting_id INTEGER NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+  idx        INTEGER NOT NULL,
+  label      TEXT    NOT NULL DEFAULT '',
+  person_id  INTEGER REFERENCES person(id) ON DELETE SET NULL,
+  UNIQUE (meeting_id, idx)
+);
+CREATE TABLE IF NOT EXISTS meeting_segment (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  meeting_id  INTEGER NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+  start_ms    INTEGER NOT NULL,
+  end_ms      INTEGER NOT NULL,
+  text        TEXT    NOT NULL DEFAULT '',
+  speaker_idx INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_segment_time ON meeting_segment(meeting_id, start_ms);
+PRAGMA user_version = 5;
+";
+
 /// 按版本号依次执行的迁移；下标 i 的脚本把 user_version 从 i 升到 i + 1
-const MIGRATIONS: [&str; 4] = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
+const MIGRATIONS: [&str; 5] = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5];
 
 /// memo 别名 m，LEFT JOIN 项目 p、人员 pe（名称只读）
 const COLUMNS: &str = "m.id, m.title, m.content, m.type, m.status, m.priority, m.source_channel, \
@@ -1873,7 +1909,7 @@ mod tests {
         }
         assert_eq!(user_version(&c).unwrap(), 0);
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4); // 0 → 1 → 2 → 3 → 4 依次迁到最新
+        assert_eq!(user_version(&c).unwrap(), 5); // 0 → 1 → … → 5 依次迁到最新
         assert!(!cols(&c).contains(&"source_person".to_string()), "旧列已删除");
         assert!(cols(&c).contains(&"ai_questions".to_string()));
         let people: Vec<String> = list_dict(&c, "person", true).unwrap().into_iter().map(|p| p.name).collect();
@@ -1890,7 +1926,7 @@ mod tests {
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4); // 0 → 1 → 2 → 3 → 4 依次迁到最新
+        assert_eq!(user_version(&c).unwrap(), 5); // 0 → 1 → … → 5 依次迁到最新
         assert_eq!(list_dict(&c, "person", true).unwrap().len(), 2);
         assert_eq!(list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total, 5);
         let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
@@ -1921,7 +1957,7 @@ mod tests {
         };
 
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
         for col in ["source", "external_type", "external_id", "external_url", "synced_at", "sync_error", "pending_writeback", "local_note", "project_remote"] {
             assert!(cols(&c).contains(&col.to_string()), "{col}");
         }
@@ -1947,7 +1983,7 @@ mod tests {
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
         assert_eq!(list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total, 3);
     }
 
@@ -2000,7 +2036,7 @@ mod tests {
         let settings = snapshot(&c, "setting", None);
 
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
         assert_eq!(cols(&c).len(), ncols + 4);
         assert!(cols(&c).ends_with(&["claude_session_id", "work_dir", "archived_at", "sort_key"].map(String::from)));
         assert_eq!(snapshot(&c, "memo", Some(ncols)), before, "原有列逐字段不变");
@@ -2012,7 +2048,7 @@ mod tests {
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
         assert_eq!(cols(&c).len(), ncols + 4);
         assert_eq!(all.len(), 2);
     }
@@ -2037,17 +2073,17 @@ mod tests {
         let ncols = cols(&c).len();
         let before: Vec<Vec<String>> = tables.iter().map(|t| snapshot(&c, t, if *t == "memo" { Some(ncols) } else { None })).collect();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
         for (t, b) in tables.iter().zip(&before) {
             assert_eq!(&snapshot(&c, t, if *t == "memo" { Some(ncols) } else { None }), b, "{t} 不变");
         }
         let n = list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total;
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
         let fk: Vec<String> = { let mut st = c.prepare("PRAGMA foreign_key_check").unwrap(); st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect() };
         assert!(fk.is_empty());
         let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
-        println!("real backup copy: user_version {v0} -> 4, memo rows {n}, memo cols {ncols} -> {}, integrity {ok}", cols(&c).len());
+        println!("real backup copy: user_version {v0} -> 5, memo rows {n}, memo cols {ncols} -> {}, integrity {ok}", cols(&c).len());
     }
 
     #[test]
@@ -2411,7 +2447,7 @@ mod tests {
         let ncols = cols(&c).len();
         let before = snapshot(&c, "memo", None);
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
         assert_eq!(snapshot(&c, "memo", Some(ncols)), before, "原有列逐字段不变");
         let idx: Vec<String> = {
             let mut st = c.prepare("SELECT name FROM pragma_index_list('memo')").unwrap();
@@ -2419,7 +2455,27 @@ mod tests {
         };
         assert!(idx.contains(&"idx_memo_archived".into()) && idx.contains(&"idx_memo_sort_key".into()), "{idx:?}");
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(user_version(&c).unwrap(), 5);
+    }
+
+    #[test]
+    fn migration_v4_to_v5_adds_meeting_tables() {
+        let c = v2_db();
+        c.execute_batch(&format!("BEGIN;\n{MIGRATION_3}\nCOMMIT;\nBEGIN;\n{MIGRATION_4}\nCOMMIT;")).unwrap();
+        c.execute("INSERT INTO memo (title, type) VALUES ('旧条目', 'task')", []).unwrap();
+        let before = snapshot(&c, "memo", None);
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 5);
+        assert_eq!(snapshot(&c, "memo", None), before);
+        for t in ["meeting", "meeting_speaker", "meeting_segment"] {
+            let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{t}");
+        }
+        let idx: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'idx_meeting_segment_time'", [], |r| r.get(0)).unwrap();
+        assert_eq!(idx, 1);
+        assert!(c.execute("INSERT INTO meeting (title, status) VALUES ('x', 'paused')", []).is_err(), "status 白名单");
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 5);
     }
 
     fn archived_titles(c: &Connection, archived: &str) -> Vec<String> {

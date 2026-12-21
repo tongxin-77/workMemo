@@ -1,4 +1,372 @@
-//! 会议记录：本地语音转写 + 区分说话人（sherpa-onnx）。当前只验证依赖链路。
+//! 会议记录：本地录音（recorder.rs）、会议数据（meeting / meeting_speaker / meeting_segment 表）、
+//! 录音播放协议 wmrec（http://wmrec.localhost/<id>.wav，支持 Range）。转写（sherpa-onnx）在后续步骤接入。
+//! 录音文件：<app_data_dir>/meetings/<id>.wav，只在本机。
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+use tauri::http::{Response, StatusCode};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::commands::Db;
+use crate::db::NOW;
+use crate::recorder::{self, Recorder};
+
+#[derive(Debug, Serialize)]
+pub struct Meeting {
+    pub id: i64,
+    pub title: String,
+    pub project_id: Option<i64>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub duration_ms: i64,
+    pub audio_file: String,
+    /// recording | processing | done | failed
+    pub status: String,
+    pub summary: Option<String>,
+    pub todos_json: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Speaker {
+    pub id: i64,
+    pub idx: i64,
+    pub label: String,
+    pub person_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Segment {
+    pub id: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    pub speaker_idx: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeetingDetail {
+    pub meeting: Meeting,
+    pub speakers: Vec<Speaker>,
+    pub segments: Vec<Segment>,
+}
+
+const COLUMNS: &str = "id, title, project_id, started_at, ended_at, duration_ms, audio_file, status, summary, todos_json, created_at";
+
+fn row_to_meeting(r: &Row) -> rusqlite::Result<Meeting> {
+    Ok(Meeting {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        project_id: r.get(2)?,
+        started_at: r.get(3)?,
+        ended_at: r.get(4)?,
+        duration_ms: r.get(5)?,
+        audio_file: r.get(6)?,
+        status: r.get(7)?,
+        summary: r.get(8)?,
+        todos_json: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+
+/// 16k / 16-bit 单声道：样本数 → 毫秒
+fn samples_to_ms(n: u64) -> i64 {
+    (n * 1000 / recorder::RATE as u64) as i64
+}
+
+pub fn get(conn: &Connection, id: i64) -> Result<Meeting, String> {
+    conn.query_row(&format!("SELECT {COLUMNS} FROM meeting WHERE id = ?1"), [id], row_to_meeting)
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("会议 {id} 不存在"))
+}
+
+pub fn list(conn: &Connection) -> Result<Vec<Meeting>, String> {
+    let mut st = conn.prepare(&format!("SELECT {COLUMNS} FROM meeting ORDER BY started_at DESC, id DESC")).map_err(|e| e.to_string())?;
+    let rows = st.query_map([], row_to_meeting).map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// 新建一条录音中的会议，录音文件名为 <id>.wav
+pub fn create(conn: &Connection, title: &str, project_id: Option<i64>) -> Result<Meeting, String> {
+    let title = match title.trim() {
+        "" => "未命名会议",
+        t => t,
+    };
+    conn.execute("INSERT INTO meeting (title, project_id) VALUES (?1, ?2)", params![title, project_id])
+        .map_err(|e| if e.to_string().contains("FOREIGN KEY") { "项目不存在".to_string() } else { e.to_string() })?;
+    let id = conn.last_insert_rowid();
+    conn.execute("UPDATE meeting SET audio_file = ?2 WHERE id = ?1", params![id, format!("{id}.wav")]).map_err(|e| e.to_string())?;
+    get(conn, id)
+}
+
+/// 录音结束：写结束时间、时长与状态
+pub fn finish(conn: &Connection, id: i64, duration_ms: i64, status: &str) -> Result<Meeting, String> {
+    conn.execute(
+        &format!("UPDATE meeting SET ended_at = {NOW}, duration_ms = ?2, status = ?3 WHERE id = ?1"),
+        params![id, duration_ms, status],
+    )
+    .map_err(|e| e.to_string())?;
+    get(conn, id)
+}
+
+pub fn detail(conn: &Connection, id: i64) -> Result<MeetingDetail, String> {
+    let meeting = get(conn, id)?;
+    let mut st = conn.prepare("SELECT id, idx, label, person_id FROM meeting_speaker WHERE meeting_id = ?1 ORDER BY idx").map_err(|e| e.to_string())?;
+    let speakers = st
+        .query_map([id], |r| Ok(Speaker { id: r.get(0)?, idx: r.get(1)?, label: r.get(2)?, person_id: r.get(3)? }))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut st = conn
+        .prepare("SELECT id, start_ms, end_ms, text, speaker_idx FROM meeting_segment WHERE meeting_id = ?1 ORDER BY start_ms, id")
+        .map_err(|e| e.to_string())?;
+    let segments = st
+        .query_map([id], |r| Ok(Segment { id: r.get(0)?, start_ms: r.get(1)?, end_ms: r.get(2)?, text: r.get(3)?, speaker_idx: r.get(4)? }))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(MeetingDetail { meeting, speakers, segments })
+}
+
+pub fn rename(conn: &Connection, id: i64, title: &str) -> Result<Meeting, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("会议标题不能为空".into());
+    }
+    if conn.execute("UPDATE meeting SET title = ?2 WHERE id = ?1", params![id, title]).map_err(|e| e.to_string())? == 0 {
+        return Err(format!("会议 {id} 不存在"));
+    }
+    get(conn, id)
+}
+
+/// 删除会议（说话人、片段由外键级联删除）及其录音文件
+pub fn delete(conn: &Connection, dir: &Path, id: i64) -> Result<(), String> {
+    let m = get(conn, id)?;
+    conn.execute("DELETE FROM meeting WHERE id = ?1", [id]).map_err(|e| e.to_string())?;
+    if let Some(p) = wav_path(dir, &m.audio_file) {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 崩溃恢复
+
+/// 未 finalize 的 wav（hound 只在 finalize 时写长度）：按文件实际大小改写 RIFF 与 data 块长度，返回 data 字节数
+pub fn repair_wav(path: &Path) -> std::io::Result<u64> {
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "不是 wav 文件");
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let len = f.metadata()?.len();
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head)?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return Err(bad());
+    }
+    let mut off = 12u64;
+    let data_start = loop {
+        let mut ch = [0u8; 8];
+        f.seek(SeekFrom::Start(off))?;
+        f.read_exact(&mut ch)?;
+        if &ch[0..4] == b"data" {
+            break off + 8;
+        }
+        let size = u32::from_le_bytes(ch[4..8].try_into().unwrap()) as u64;
+        off += 8 + size + (size & 1);
+        if off + 8 > len {
+            return Err(bad());
+        }
+    };
+    let data_len = (len - data_start) & !1; // 16-bit 单声道：块对齐 2 字节
+    f.set_len(data_start + data_len)?;
+    f.seek(SeekFrom::Start(4))?;
+    f.write_all(&((data_start + data_len - 8) as u32).to_le_bytes())?;
+    f.seek(SeekFrom::Start(data_start - 4))?;
+    f.write_all(&(data_len as u32).to_le_bytes())?;
+    Ok(data_len)
+}
+
+/// 启动时调用（此时不可能有录音在进行）：上次异常退出留下的 status=recording 会议，
+/// 修复 wav 头后按实际时长改为 done；没有可用录音的改为 failed。返回修复的条数
+pub fn recover(conn: &Connection, dir: &Path) -> Result<usize, String> {
+    let mut st = conn.prepare("SELECT id, audio_file FROM meeting WHERE status = 'recording'").map_err(|e| e.to_string())?;
+    let stale: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    for (id, file) in &stale {
+        let bytes = wav_path(dir, file).and_then(|p| repair_wav(&p).ok()).unwrap_or(0);
+        let ms = samples_to_ms(bytes / 2);
+        conn.execute(
+            "UPDATE meeting SET duration_ms = ?2, status = ?3,
+               ended_at = strftime('%Y-%m-%dT%H:%M:%S', started_at, '+' || (?2 / 1000) || ' seconds') WHERE id = ?1",
+            params![id, ms, if ms > 0 { "done" } else { "failed" }],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(stale.len())
+}
+
+// ---------------------------------------------------------------- wmrec 协议
+
+/// 单次响应最多返回的字节数（约 1 分钟录音），不把整个文件读进内存
+const CHUNK: u64 = 2 * 1024 * 1024;
+
+/// GUI：app_data_dir/meetings
+pub fn dir_of_app(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("meetings"))
+}
+
+/// 文件名只能是 <正整数>.wav
+pub fn valid_name(name: &str) -> bool {
+    name.strip_suffix(".wav").is_some_and(|id| !id.is_empty() && id.len() <= 18 && id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0'))
+}
+
+fn wav_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    valid_name(name).then(|| dir.join(name))
+}
+
+/// Range 头 → 闭区间 [start, end]；无 Range 视为 bytes=0-；不支持多段；越界或格式错误返回 Err（416）
+pub fn parse_range(header: Option<&str>, total: u64) -> Result<(u64, u64), ()> {
+    let spec = match header {
+        None => "0-",
+        Some(h) => h.trim().strip_prefix("bytes=").ok_or(())?,
+    };
+    if spec.contains(',') || total == 0 {
+        return Err(());
+    }
+    let (a, b) = spec.split_once('-').ok_or(())?;
+    let num = |s: &str| s.trim().parse::<u64>().map_err(|_| ());
+    let (start, end) = match (a.trim().is_empty(), b.trim().is_empty()) {
+        (true, false) => {
+            let n = num(b)?;
+            if n == 0 {
+                return Err(());
+            }
+            (total.saturating_sub(n), total - 1)
+        }
+        (false, true) => (num(a)?, total - 1),
+        (false, false) => (num(a)?, num(b)?.min(total - 1)),
+        (true, true) => return Err(()),
+    };
+    if start >= total || start > end {
+        return Err(());
+    }
+    Ok((start, end))
+}
+
+/// wmrec 协议：路径 /<id>.wav；非法路径 403，不存在 404，Range 越界 416，否则 206
+pub fn serve(dir: &Path, uri_path: &str, range: Option<&str>) -> Response<Vec<u8>> {
+    let text = |code: StatusCode, msg: &str| {
+        Response::builder().status(code).header("Content-Type", "text/plain").body(msg.as_bytes().to_vec()).unwrap()
+    };
+    let Some(path) = wav_path(dir, uri_path.strip_prefix('/').unwrap_or("")) else {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    };
+    let Ok(mut f) = File::open(&path) else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    let total = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok((start, end)) = parse_range(range, total) else {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header("Content-Range", format!("bytes */{total}"))
+            .body(Vec::new())
+            .unwrap();
+    };
+    let end = end.min(start + CHUNK - 1);
+    let mut body = vec![0u8; (end - start + 1) as usize];
+    if f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(&mut body)).is_err() {
+        return text(StatusCode::INTERNAL_SERVER_ERROR, "read error");
+    }
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header("Content-Type", "audio/wav")
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+        .header("Content-Length", body.len().to_string())
+        .body(body)
+        .unwrap()
+}
+
+// ---------------------------------------------------------------- 命令
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LevelPayload {
+    meeting_id: i64,
+    rms: f32,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SilentPayload {
+    meeting_id: i64,
+}
+
+fn lock<'a>(db: &'a State<'_, Db>) -> Result<std::sync::MutexGuard<'a, Connection>, String> {
+    db.lock().map_err(|e| e.to_string())
+}
+
+/// 新建会议并开始录音；电平经 meeting://level 推送，开头约 3 秒全零经 meeting://silent 推送
+#[tauri::command]
+pub fn meeting_start(app: AppHandle, db: State<'_, Db>, rec: State<'_, Recorder>, title: String, project_id: Option<i64>) -> Result<Meeting, String> {
+    if rec.current().is_some() {
+        return Err("已有会议正在录音，请先停止".into());
+    }
+    let dir = dir_of_app(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建录音目录失败：{e}"))?;
+    let m = create(&*lock(&db)?, &title, project_id)?;
+    let (id, emitter) = (m.id, app.clone());
+    let on_event = Box::new(move |e: recorder::Event| {
+        let _ = match e {
+            recorder::Event::Level(rms) => emitter.emit("meeting://level", LevelPayload { meeting_id: id, rms }),
+            recorder::Event::Silent => emitter.emit("meeting://silent", SilentPayload { meeting_id: id }),
+        };
+    });
+    // 下游钩子（VAD / 转写）第 4 步接入
+    if let Err(e) = rec.start(id, dir.join(&m.audio_file), on_event, None) {
+        let _ = lock(&db)?.execute("DELETE FROM meeting WHERE id = ?1", [id]);
+        return Err(e);
+    }
+    Ok(m)
+}
+
+#[tauri::command]
+pub fn meeting_stop(db: State<'_, Db>, rec: State<'_, Recorder>, id: i64) -> Result<Meeting, String> {
+    match rec.stop(id) {
+        Ok(n) => finish(&*lock(&db)?, id, samples_to_ms(n), "done"),
+        Err(e) => {
+            if get(&*lock(&db)?, id)?.status == "recording" {
+                finish(&*lock(&db)?, id, 0, "failed")?;
+            }
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn meeting_list(db: State<'_, Db>) -> Result<Vec<Meeting>, String> {
+    list(&*lock(&db)?)
+}
+
+#[tauri::command]
+pub fn meeting_get(db: State<'_, Db>, id: i64) -> Result<MeetingDetail, String> {
+    detail(&*lock(&db)?, id)
+}
+
+#[tauri::command]
+pub fn meeting_rename(db: State<'_, Db>, id: i64, title: String) -> Result<Meeting, String> {
+    rename(&*lock(&db)?, id, &title)
+}
+
+#[tauri::command]
+pub fn meeting_delete(app: AppHandle, db: State<'_, Db>, rec: State<'_, Recorder>, id: i64) -> Result<(), String> {
+    if rec.current() == Some(id) {
+        return Err("会议正在录音，请先停止".into());
+    }
+    delete(&*lock(&db)?, &dir_of_app(&app)?, id)
+}
 
 #[cfg(test)]
 mod tests {
@@ -29,5 +397,153 @@ mod tests {
         let text = stream.get_result().expect("result").text;
         println!("识别结果: {text}");
         assert!(!text.trim().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        crate::db::init(&c).unwrap();
+        c
+    }
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wm-meet-{}", crate::claude::new_uuid()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_wav(path: &Path, n: usize) {
+        let mut w = hound::WavWriter::create(path, recorder::wav_spec()).unwrap();
+        for i in 0..n {
+            w.write_sample((i % 1000) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn crud_and_delete_cascades() {
+        let c = conn();
+        let dir = tmp();
+        let pid = crate::db::ensure_dict_item(&c, "project", "项目A").unwrap();
+        let m = create(&c, " 周会 ", Some(pid)).unwrap();
+        assert_eq!((m.title.as_str(), m.status.as_str(), m.audio_file.clone(), m.project_id), ("周会", "recording", format!("{}.wav", m.id), Some(pid)));
+        assert!(m.ended_at.is_none() && !m.started_at.is_empty() && !m.created_at.is_empty());
+        assert!(create(&c, "x", Some(9999)).unwrap_err().contains("项目不存在"));
+        assert_eq!(create(&c, "  ", None).unwrap().title, "未命名会议");
+
+        let f = finish(&c, m.id, 61_500, "done").unwrap();
+        assert_eq!((f.status.as_str(), f.duration_ms), ("done", 61_500));
+        assert!(f.ended_at.is_some());
+        assert_eq!(rename(&c, m.id, "评审会").unwrap().title, "评审会");
+        assert!(rename(&c, m.id, " ").is_err());
+        assert!(rename(&c, 9999, "x").is_err());
+        assert_eq!(list(&c).unwrap().len(), 2);
+
+        c.execute("INSERT INTO meeting_speaker (meeting_id, idx, label) VALUES (?1, 0, '说话人 1'), (?1, 1, '说话人 2')", [m.id]).unwrap();
+        assert!(c.execute("INSERT INTO meeting_speaker (meeting_id, idx, label) VALUES (?1, 1, '重复')", [m.id]).is_err(), "UNIQUE(meeting_id, idx)");
+        c.execute("INSERT INTO meeting_segment (meeting_id, start_ms, end_ms, text, speaker_idx) VALUES (?1, 5000, 6000, '第二句', 1), (?1, 0, 1200, '第一句', 0)", [m.id]).unwrap();
+        let d = detail(&c, m.id).unwrap();
+        assert_eq!(d.speakers.len(), 2);
+        assert_eq!(d.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["第一句", "第二句"], "按开始时间排序");
+
+        write_wav(&dir.join(&m.audio_file), 100);
+        delete(&c, &dir, m.id).unwrap();
+        assert!(get(&c, m.id).is_err());
+        assert!(!dir.join(&m.audio_file).exists(), "录音文件已删除");
+        let left: i64 = c.query_row("SELECT (SELECT count(*) FROM meeting_speaker) + (SELECT count(*) FROM meeting_segment)", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "说话人与片段级联删除");
+        assert!(delete(&c, &dir, m.id).is_err());
+        // 删除项目：会议的 project_id 置空
+        let m2 = create(&c, "y", Some(pid)).unwrap();
+        c.execute("DELETE FROM memo", []).unwrap();
+        crate::db::delete_dict_item(&c, "project", pid).unwrap();
+        assert_eq!(get(&c, m2.id).unwrap().project_id, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recover_repairs_unfinalized_wav() {
+        let c = conn();
+        let dir = tmp();
+        // 模拟异常退出：wav 头的长度还是占位的 0，末尾还有半个样本
+        let m = create(&c, "崩溃的会", None).unwrap();
+        let path = dir.join(&m.audio_file);
+        write_wav(&path, 24_000);
+        let mut b = std::fs::read(&path).unwrap();
+        let data = b.windows(4).position(|w| w == b"data").unwrap();
+        b[4..8].copy_from_slice(&0u32.to_le_bytes());
+        b[data + 4..data + 8].copy_from_slice(&0u32.to_le_bytes());
+        b.push(7);
+        std::fs::write(&path, &b).unwrap();
+        assert_eq!(hound::WavReader::open(&path).map(|r| r.len()).unwrap_or(0), 0, "修复前读不到样本");
+        let no_file = create(&c, "没有录音", None).unwrap();
+        let done = create(&c, "正常结束", None).unwrap();
+        finish(&c, done.id, 1000, "done").unwrap();
+        c.execute("UPDATE meeting SET started_at = '2026-12-21T10:00:00' WHERE id = ?1", [m.id]).unwrap();
+
+        assert_eq!(recover(&c, &dir).unwrap(), 2);
+        let r = get(&c, m.id).unwrap();
+        assert_eq!((r.status.as_str(), r.duration_ms, r.ended_at.as_deref()), ("done", 1500, Some("2026-12-21T10:00:01")));
+        let rd = hound::WavReader::open(&path).unwrap();
+        assert_eq!(rd.spec(), recorder::wav_spec());
+        let s: Vec<i16> = rd.into_samples::<i16>().map(Result::unwrap).collect();
+        assert_eq!(s.len(), 24_000);
+        assert_eq!(s[999], 999);
+        assert_eq!(get(&c, no_file.id).unwrap().status, "failed");
+        assert_eq!(get(&c, done.id).unwrap().duration_ms, 1000, "已结束的不动");
+        assert_eq!(recover(&c, &dir).unwrap(), 0);
+        assert!(repair_wav(&dir.join("nope.wav")).is_err());
+        std::fs::write(dir.join("x.wav"), b"not a wav file at all").unwrap();
+        assert!(repair_wav(&dir.join("x.wav")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range(Some("bytes=0-"), 1000), Ok((0, 999)));
+        assert_eq!(parse_range(None, 1000), Ok((0, 999)));
+        assert_eq!(parse_range(Some("bytes=100-199"), 1000), Ok((100, 199)));
+        assert_eq!(parse_range(Some("bytes=-500"), 1000), Ok((500, 999)));
+        assert_eq!(parse_range(Some("bytes=-5000"), 1000), Ok((0, 999)));
+        assert_eq!(parse_range(Some("bytes=900-5000"), 1000), Ok((900, 999)), "结尾越界截到文件末尾");
+        for bad in ["bytes=1000-", "bytes=2000-3000", "bytes=200-100", "bytes=-0", "bytes=-", "bytes=a-b", "items=0-", "bytes=0-1,5-6"] {
+            assert_eq!(parse_range(Some(bad), 1000), Err(()), "{bad}");
+        }
+        assert_eq!(parse_range(Some("bytes=0-"), 0), Err(()));
+    }
+
+    #[test]
+    fn serve_validates_path_and_ranges() {
+        let dir = tmp();
+        write_wav(&dir.join("3.wav"), 1000); // 44 + 2000 字节
+        let total = std::fs::metadata(dir.join("3.wav")).unwrap().len();
+        let r = serve(&dir, "/3.wav", Some("bytes=100-199"));
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers()["Content-Type"], "audio/wav");
+        assert_eq!(r.headers()["Accept-Ranges"], "bytes");
+        assert_eq!(r.headers()["Content-Range"], format!("bytes 100-199/{total}"));
+        assert_eq!(r.body(), &std::fs::read(dir.join("3.wav")).unwrap()[100..200]);
+        let r = serve(&dir, "/3.wav", None);
+        assert_eq!((r.status(), r.body().len() as u64), (StatusCode::PARTIAL_CONTENT, total));
+        assert_eq!(serve(&dir, "/3.wav", Some("bytes=-500")).body().len(), 500);
+        let r = serve(&dir, "/3.wav", Some("bytes=99999-"));
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(r.headers()["Content-Range"], format!("bytes */{total}"));
+        assert_eq!(serve(&dir, "/4.wav", None).status(), StatusCode::NOT_FOUND);
+        for p in ["/../x.wav", "/abc.wav", "/1.wav/../..", "/0.wav", "/03.wav", "/3.WAV", "/3.wav.exe", "/3", "/%2e%2e/x.wav", "//3.wav", "/sub/3.wav", "/C:/3.wav", "/-3.wav", "/.wav"] {
+            assert_eq!(serve(&dir, p, None).status(), StatusCode::FORBIDDEN, "{p}");
+        }
+        assert!(valid_name("12.wav") && !valid_name("../x.wav") && !valid_name("abc.wav") && !valid_name("1.wav/../.."));
+        // 大文件：单次最多返回 CHUNK 字节
+        let big = dir.join("5.wav");
+        File::create(&big).unwrap().set_len(CHUNK * 3).unwrap();
+        let r = serve(&dir, "/5.wav", Some("bytes=0-"));
+        assert_eq!(r.body().len() as u64, CHUNK);
+        assert_eq!(r.headers()["Content-Range"], format!("bytes 0-{}/{}", CHUNK - 1, CHUNK * 3));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

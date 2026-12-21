@@ -929,3 +929,27 @@ workMemo/
 - `reorder_memo(id, before_id?, after_id?, group_ids)`：before / after 为落点上下相邻条目。两者都有 `sort_key` → 取中间值；只有一侧（组首 / 组尾）→ 相邻值 ∓ 1；相邻条目没有 `sort_key`，或间隔 < 1e-6 → 按 `group_ids`（拖动后该组的显示顺序）依次编号 1..n。只写涉及的行，不改 `updated_at`（不影响同步的改动检测）。
 - 有关键字搜索或 AI 查询条件、或在「归档」视图时不能排序，底栏显示原因；看板此时仍可拖到另一列改状态（不写落点）。看板跨列：先走原改状态流程（禅道工时、回写确认），成功后再写落点；取消则卡片回到原列。
 
+
+## 19. 会议记录（进行中）
+
+> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。转写与会议页面在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
+
+### 19.1 数据表（迁移 4 → 5）
+
+- `meeting`：`title`、`project_id`（引用 project，删项目时置空）、`started_at` / `ended_at`、`duration_ms`、`audio_file`（`<id>.wav`）、`status`（recording / processing / done / failed）、`summary`、`todos_json`、`created_at`。时间格式同其他表（本地时间 `YYYY-MM-DDTHH:MM:SS`）。
+- `meeting_speaker`：`meeting_id`、`idx`、`label`、`person_id`（引用 person，删人员时置空），UNIQUE(meeting_id, idx)。
+- `meeting_segment`：`meeting_id`、`start_ms`、`end_ms`、`text`、`speaker_idx`，索引 (meeting_id, start_ms)。
+- 说话人和片段都对 meeting 设置 ON DELETE CASCADE（库已开启 `foreign_keys`）。删除会议时一并删除 `meetings/<id>.wav`。
+
+### 19.2 录音流程
+
+- `meeting_start(title, project_id?)`：插入 status = recording 的会议，然后用 cpal 打开默认输入设备（WASAPI）。打不开时删除该记录，并返回中文错误（找不到设备、系统禁止访问、被独占等）。同一时间只允许一个录音。
+- cpal 回调只把样本转成 f32 发进通道。录音线程依次做这些事：混成单声道，线性插值重采样到 16kHz，用 hound 追加写入 `<app_data_dir>/meetings/<id>.wav`（16k、mono、16-bit PCM），约每 100ms 推送一次 `meeting://level {meetingId, rms}`，最后把 16k 样本交给可选的下游钩子（第 4 步在这里接 VAD 和 ASR）。
+- 麦克风静音检测：如果开头 3 秒的样本全是 0（多半是 Windows 隐私设置禁止桌面应用使用麦克风），推送一次 `meeting://silent {meetingId}`，由前端提示用户打开 `ms-settings:privacy-microphone`。
+- `meeting_stop(id)`：finalize wav，写入 `ended_at`、`duration_ms`，status 设为 done（接入转写后改为 processing）。录音线程出错时 status 设为 failed。
+- 崩溃恢复：hound 只在 finalize 时写入长度字段。应用启动时，把仍为 recording 的会议按文件实际大小改写 RIFF 和 data 块长度（`repair_wav`），再按实际时长设为 done，`ended_at` 取 `started_at` 加上时长；没有可用录音的设为 failed。
+
+### 19.3 wmrec 协议
+
+- 用 `<audio src="http://wmrec.localhost/<id>.wav">` 播放（`api.meetingAudioUrl`）。只服务 `meetings/<正整数>.wav`，其他路径一律返回 403，文件不存在返回 404。
+- 异步协议，在单独线程里读文件。支持 `Range`（`bytes=a-b`、`bytes=a-`、`bytes=-n`；没有 Range 头按 `bytes=0-` 处理），返回 206 和 `Content-Range`、`Accept-Ranges: bytes`、`Content-Type: audio/wav`，越界返回 416。单次响应最多 2 MB，不把整个文件读进内存。CSP 为 null，不需要放行。

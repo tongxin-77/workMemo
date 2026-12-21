@@ -12,6 +12,7 @@ mod models;
 mod mock;
 mod prefill;
 mod push;
+mod recorder;
 mod sync;
 mod zentao;
 
@@ -156,6 +157,14 @@ pub fn run() {
             Ok(root) => attach::serve(&root, req.uri().path()),
             Err(_) => attach::serve(std::path::Path::new(""), "/"),
         })
+        // 会议录音播放：<audio src="http://wmrec.localhost/<id>.wav">，只服务 meetings/<正整数>.wav，支持 Range（可拖动）
+        .register_asynchronous_uri_scheme_protocol("wmrec", |ctx, req, responder| {
+            let dir = meeting::dir_of_app(ctx.app_handle()).unwrap_or_default();
+            std::thread::spawn(move || {
+                let range = req.headers().get("range").and_then(|v| v.to_str().ok());
+                responder.respond(meeting::serve(&dir, req.uri().path(), range));
+            });
+        })
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -165,6 +174,9 @@ pub fn run() {
             app.manage::<commands::Db>(Mutex::new(conn));
             app.manage::<agent::Agent>(Mutex::default());
             app.manage(sync::PendingPlan::default());
+            app.manage(recorder::Recorder::default());
+            // 上次异常退出时仍在录音的会议：修复 wav 头并结束
+            let _ = meeting::recover(&app.state::<commands::Db>().lock().unwrap(), &dir.join("meetings"));
             setup_tray(app)?;
             start_due_notifier(app.handle().clone());
             start_change_watcher(app.handle().clone());
@@ -228,6 +240,12 @@ pub fn run() {
             models::model_status,
             models::model_download,
             models::model_import,
+            meeting::meeting_start,
+            meeting::meeting_stop,
+            meeting::meeting_list,
+            meeting::meeting_get,
+            meeting::meeting_rename,
+            meeting::meeting_delete,
             is_debug,
         ])
         .run(tauri::generate_context!())

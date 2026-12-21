@@ -484,6 +484,59 @@ export const modelDownload = () => invoke<ModelStatus>("model_download");
 export const modelImport = (dir: string) => invoke<string[]>("model_import", { dir });
 export const onModelProgress = (cb: (p: ModelProgress) => void) => listen<ModelProgress>("model://progress", (e) => cb(e.payload));
 
+// ---- 会议记录（设计文档第 19 节） ----
+
+export type MeetingStatus = "recording" | "processing" | "done" | "failed";
+export interface Meeting {
+  id: number;
+  title: string;
+  project_id: number | null;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number;
+  /** <id>.wav，播放地址见 meetingAudioUrl */
+  audio_file: string;
+  status: MeetingStatus;
+  summary: string | null;
+  todos_json: string | null;
+  created_at: string;
+}
+export interface MeetingSpeaker {
+  id: number;
+  idx: number;
+  label: string;
+  person_id: number | null;
+}
+export interface MeetingSegment {
+  id: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  speaker_idx: number | null;
+}
+export interface MeetingDetail {
+  meeting: Meeting;
+  speakers: MeetingSpeaker[];
+  segments: MeetingSegment[];
+}
+/** 新建会议并开始录音（同一时间只能有一个录音） */
+export const meetingStart = (title: string, projectId?: number | null) => invoke<Meeting>("meeting_start", { title, projectId });
+export const meetingStop = (id: number) => invoke<Meeting>("meeting_stop", { id });
+export const meetingList = () => invoke<Meeting[]>("meeting_list");
+export const meetingGet = (id: number) => invoke<MeetingDetail>("meeting_get", { id });
+export const meetingRename = (id: number, title: string) => invoke<Meeting>("meeting_rename", { id, title });
+/** 删除会议记录及录音文件；录音中不能删 */
+export const meetingDelete = (id: number) => invoke<void>("meeting_delete", { id });
+/** 录音约每 100ms 推送一次电平（rms 0..1） */
+export const onMeetingLevel = (cb: (p: { meetingId: number; rms: number }) => void) =>
+  listen<{ meetingId: number; rms: number }>("meeting://level", (e) => cb(e.payload));
+/** 开头约 3 秒全是 0：多为 Windows 隐私设置禁止了麦克风，提示用户打开 ms-settings:privacy-microphone */
+export const onMeetingSilent = (cb: (p: { meetingId: number }) => void) =>
+  listen<{ meetingId: number }>("meeting://silent", (e) => cb(e.payload));
+/** <audio> 播放地址（wmrec 协议，支持拖动） */
+export const meetingAudioUrl = (id: number) =>
+  /Windows|Android/i.test(navigator.userAgent) ? `http://wmrec.localhost/${id}.wav` : `wmrec://localhost/${id}.wav`;
+
 // ---- Agent 对话（3.6，设计文档 5.3 / 第 9 节） ----
 
 export interface AgentChange {

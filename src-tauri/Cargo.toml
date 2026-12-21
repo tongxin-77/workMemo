@@ -36,6 +36,9 @@ sherpa-onnx = "2.0.4"
 # 会议转写模型下载后解压 tar.bz2（bzip2 默认纯 Rust 实现，无需 C 库）
 tar = "0.4"
 bzip2 = "0.6"
+# 会议录音：cpal 读默认麦克风（Windows 上走 WASAPI），hound 写 16k 单声道 wav
+cpal = "0.18"
+hound = "3.5"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
