@@ -946,8 +946,8 @@ workMemo/
 - `meeting_start(title, project_id?, speaker_count?)`：插入 status = recording 的会议，然后用 cpal 打开默认输入设备（WASAPI）。打不开时删除该记录，并返回中文错误（找不到设备、系统禁止访问、被独占等）。同一时间只允许一个录音。
 - cpal 回调只把样本转成 f32 发进通道。录音线程依次做这些事：混成单声道，线性插值重采样到 16kHz，用 hound 追加写入 `<app_data_dir>/meetings/<id>.wav`（16k、mono、16-bit PCM），约每 100ms 推送一次 `meeting://level {meetingId, rms}`，最后把 16k 样本交给可选的下游钩子（第 4 步在这里接 VAD 和 ASR）。
 - 麦克风静音检测：如果开头 3 秒的样本全是 0（多半是 Windows 隐私设置禁止桌面应用使用麦克风），推送一次 `meeting://silent {meetingId}`，由前端提示用户打开 `ms-settings:privacy-microphone`。
-- `meeting_stop(id)`：finalize wav，等转写线程把 VAD 里剩余的音频识别完，再写入 `ended_at`、`duration_ms`，status 设为 processing 并在后台做离线校正（19.5）。录音线程出错时 status 设为 failed。`meeting_start` / `meeting_stop` 是 async 命令，阻塞部分放在 `spawn_blocking`。
-- 麦克风中途断开：cpal 报流错误（忽略 DeviceChanged / RealtimeDenied / Xrun）时录音循环推送 `Event::Lost` 并退出，meeting.rs 另起线程按正常停止流程保存已录内容（同 `meeting_stop`），然后推送 `meeting://state {meetingId, status:'stopped', reason}`。
+- `meeting_stop(id)`：finalize wav，等转写线程把 VAD 里剩余的音频识别完，再写入 `ended_at`、`duration_ms`，status 设为 processing 并在后台做离线校正（19.5）。录音线程出错时 status 设为 failed（条件 UPDATE，只改仍为 recording 的，避免两个 stop 并发时把已写入的 processing 和时长覆盖）。`meeting_start` / `meeting_stop` 是 async 命令，阻塞部分放在 `spawn_blocking`。
+- 麦克风中途断开或写盘出错：cpal 报流错误（忽略 DeviceChanged / RealtimeDenied / Xrun）或写 wav 出错时录音循环推送 `Event::Lost` 并退出，finalize 照常执行（时长按实际写入的样本数；finalize 也失败时按文件实际大小 `repair_wav` 修复 wav 头），meeting.rs 另起线程按正常停止流程保存已录内容（同 `meeting_stop`），然后推送 `meeting://state {meetingId, status:'stopped', reason}`。
 - 崩溃恢复：hound 只在 finalize 时写入长度字段。应用启动时，把仍为 recording 的会议按文件实际大小改写 RIFF 和 data 块长度（`repair_wav`），再按实际时长设为 done，`ended_at` 取 `started_at` 加上时长；没有可用录音的设为 failed。
 
 ### 19.3 wmrec 协议
@@ -968,13 +968,13 @@ workMemo/
 
 ### 19.5 会后离线说话人分离与校正（第 5 步）
 
-- `meeting_stop` 在录音和转写冲刷完后把 status 设为 processing，推送 `meeting://state {meetingId, status:'processing', progress:0}`，再起后台线程：读整段 wav，跑 `OfflineSpeakerDiarization`（pyannote segmentation 3.0 `model.onnx` + CAM++，num_threads 2，min_duration_on 0.3s / off 0.5s、window_shift_ratio 0.1，均为官方默认）。进度来自 `process_with_callback`（每算完一块声纹回调一次，分段和聚类阶段没有进度），最快 500ms 推送一次。成功后 status = done，推送 `meeting://corrected {meetingId}`；失败 status = failed，实时标签、录音、文字都不动。最后推送 `meeting://state` done / failed（失败原因在 reason）。没有片段的会议不跑分离，直接 done。
+- `meeting_stop` 在录音和转写冲刷完后把 status 设为 processing，推送 `meeting://state {meetingId, status:'processing', progress:0}`，再起后台线程：读整段 wav，跑 `OfflineSpeakerDiarization`（pyannote segmentation 3.0 `model.onnx` + CAM++，num_threads 2，min_duration_on 0.3s / off 0.5s、window_shift_ratio 0.1，均为官方默认）。进度来自 `process_with_callback`（每算完一块声纹回调一次，分段和聚类阶段没有进度），最快 500ms 推送一次。成功后 status = done，推送 `meeting://corrected {meetingId}`；分离没有分出任何说话段时保留实时标签，也设为 done；其他失败 status = failed，实时标签、录音、文字都不动（仍可生成纪要，19.7）。最后推送 `meeting://state` done / failed（失败原因在 reason）。没有片段的会议不跑分离，直接 done。
 - 聚类：有 `speaker_count` 用 num_clusters，否则用阈值 `CLUSTER_THRESHOLD = 0.5`（官方默认）。四人样例上阈值 0.3 分出 6 人，0.4–0.6 稳定 4 人，0.7–0.9 为 3 人，0.5 正好居中。
 - 校正（`diarize::plan` 纯算法 + `meeting::apply_correction` 单事务写库）：每句取时间重叠最长的簇（同簇多段累加），不重叠取最近的簇；簇按句子里首次出现的顺序重编号 0..n，没有句子的簇丢弃。人员继承：每个新簇按重叠时长给句子原来的说话人投票，得票最多的旧说话人已关联 person_id 且票数过半时，继承 person_id，用户改过名（label 不等于默认的「说话人N」）的连名字一起继承；同一个旧说话人只被票数最高的新簇继承。然后删掉重建该会议的 meeting_speaker，改写 meeting_segment.speaker_idx。没有分离结果时返回错误，不改动。
 - `meeting_rediarize(id, speaker_count?)`：手动重新校正，speaker_count 覆盖已存的人数（不传为自动判断）。只在 done / failed 时可用（用条件 UPDATE 抢占为 processing，避免重复运行），录音中或校正中报错。校正中不允许删除会议。
 - 崩溃恢复：启动时把 status = processing 的会议直接设为 done，保留实时标签。校正是单个事务，中途退出数据仍一致；不自动重跑，是为了避免启动就占满 CPU，以及校正本身导致的崩溃反复出现。需要时用 `meeting_rediarize` 手动重来。
 - 性能（release、2 线程）：56.9s 样例离线分离耗时约 5–7s，RTF 约 0.09–0.13，1 小时会议约 6–8 分钟。整段音频一次读入内存（每小时约 230 MB f32）。
-- 测试：`diarize.rs` 单测覆盖重叠最长、无重叠取最近、重编号、同簇累加、继承投票、不过半不继承、同一旧说话人只继承一次、无结果报错；`meeting.rs` 覆盖事务写库与失败不改动；端到端 `e2e_rediarize_four_speakers`（同 19.4 的环境变量，`WM_DIAR_THRESHOLDS` 可比较阈值）：实时转写样例 → 关联人员并改名 → 模拟把最后一人误并入张三 → 校正后分回 4 人、张三只被一人继承。前端封装：`meetingRediarize`、`onMeetingCorrected`，`MeetingStateEvent` 增加 processing / done / failed 与 progress。
+- 测试：`diarize.rs` 单测覆盖重叠最长、无重叠取最近、重编号、同簇累加、继承投票、不过半不继承、同一旧说话人只继承一次、无结果报错；`meeting.rs` 覆盖事务写库与失败不改动、没有说话段时保留实时标签设为 done、出错设为 failed；端到端 `e2e_rediarize_four_speakers`（同 19.4 的环境变量，`WM_DIAR_THRESHOLDS` 可比较阈值）：实时转写样例 → 关联人员并改名 → 模拟把最后一人误并入张三 → 校正后分回 4 人、张三只被一人继承。前端封装：`meetingRediarize`、`onMeetingCorrected`，`MeetingStateEvent` 增加 processing / done / failed 与 progress。
 
 ### 19.6 会议页面（第 6 步）
 
@@ -982,20 +982,20 @@ workMemo/
 - `MeetingView.vue`：录音中显示 `MeetingRecorder`，否则显示 `MeetingDetail`（选中某场）或 `MeetingList`。转写模型没有就绪时，在列表上方嵌入引导：「去下载」直接调用 `modelDownload` 并显示进度，「手动导入」选目录调用 `modelImport`；未就绪时「新建会议」不可用。设置里的「会议转写模型」区块同时打开（`SHOW_MEETING_MODELS = true`）。
 - 列表：按开始时间倒序，显示标题、项目、日期、时长、状态（录音中 / 校正中 N% / 完成 / 失败），可重命名、删除（确认后删，录音中和校正中不能删）。新建：标题默认「会议 YYYY-MM-DD HH:mm」，项目可选（DictSelect），参会人数可选（1–100）。
 - 录音中：实时字幕按句追加，句前为说话人标签（颜色由 `utils/meeting.ts` 的 `speakerHue` 按 idx 取色相，经 CSS 变量 `--h` 区分深浅主题），在底部附近时自动滚到底；音量条（rms 按 -60..0 dB 映射）、时长、停止。收到 `meeting://silent` 时提示并可打开 `ms-settings:privacy-microphone`（capabilities 只为这一个地址放行 `opener:allow-open-url`）。收到 `stopped` 时弹出原因并进入详情。
-- 切页面不断录音：录音状态和事件监听放在模块级 store `utils/meetingState.ts`（`rec`、`meetingNav`、`meetingLive`），监听只注册一次、不随组件卸载取消，回到「会议」时直接显示 store 里的字幕。store 丢失（界面重新加载）而库里仍有 recording 的会议时，列表加载时用 `meetingGet` 接上已转写的句子。
+- 切页面不断录音：录音状态和事件监听放在模块级 store `utils/meetingState.ts`（`rec`、`meetingNav`、`meetingLive`），监听只注册一次、不随组件卸载取消，回到「会议」时直接显示 store 里的字幕。store 丢失（界面重新加载）而库里仍有 recording 的会议时，列表加载时用 `meetingGet` 接上已转写的句子；正在开始录音（`meeting_start` 未返回，此时库里已有 recording 记录，失败会被删除）时不接，接之前用 `meeting_recording_id()`（后端实际在录的会议 id）确认，判断为纯函数 `canAdopt`。
 - 详情：标题、时间、时长、状态，校正中显示进度条；`meeting://corrected` 或校正结束后自动重新 `meetingGet`（进度事件只更新进度，不查库）。`<audio>` 用 `meetingAudioUrl`；逐句列表点击跳到该句开始播放，播放时按 `currentIndex`（二分找开始 ≤ t < 结束的句子，句间空隙不高亮）高亮当前句。说话人：改名、关联人员（`meeting_speaker_set`），句子上关联了人员显示人员名；校正中不可编辑。「重新校正」可填人数，调用 `meetingRediarize`。右侧「纪要和待办」见 19.7。
 - 新命令 `meeting_speaker_set(meeting_id, idx, label?, person_id?)`：改 `meeting_speaker` 一行，整场生效（片段按 speaker_idx 引用）；label 为空恢复默认「说话人N」，person_id 为 null 取消关联；说话人不存在、人员不存在时报错且不改动。前端封装 `meetingSpeakerSet`。
 - 测试：`tests/meeting.test.ts`（说话人颜色、当前播放句、时间格式、状态文字、说话人名、音量条）、`tests/nav.test.ts`（会议导航），`meeting.rs` 单测 `set_speaker_renames_and_links_person`。
 
 ### 19.7 AI 纪要与待办（第 7 步）
 
-- 只把转写文字发给设置里的 AI 接口（用户已确认），音频不出本机。只有 status = done 的会议可以生成，录音中、校正中、失败都拒绝；没有句子时报错；未配置 AI 时报与其他 AI 功能相同的「AI 未配置…」。
-- `meeting_summarize(id)`：逐句整理成「[m:ss] [说话人] 文字」（关联了人员用人员名，否则用 label，无说话人为「未识别」）。提示词 `ai::prompts::meeting_minutes(会议日期含星期, 清单)`：summary 为「议题 / 结论 / 分歧与待定」三节的 Markdown；todos 每项 `{title, content, owner, project, due_date, quote, time}`，owner / project 只能从启用清单选、选不到留空，相对日期按会议日期换算。time 是原话所在行的时间（让模型抄时间比算毫秒可靠），后端换算并对齐到最近的句子开始，存为 `start_ms`。
+- 只把转写文字发给设置里的 AI 接口（用户已确认），音频不出本机。status = done 或 failed（校正失败，实时标签还在）的会议可以生成，录音中、校正中拒绝；没有句子时报错；未配置 AI 时报与其他 AI 功能相同的「AI 未配置…」。
+- `meeting_summarize(id)`：逐句整理成「[m:ss] [说话人] 文字」（关联了人员用人员名，否则用 label，无说话人为「未识别」）。提示词 `ai::prompts::meeting_minutes(会议日期含星期, 清单)`：summary 为「议题 / 结论 / 分歧与待定」三节的 Markdown；todos 每项 `{title, content, owner, project, due_date, quote, time}`，owner / project 只能从启用清单选、选不到留空，相对日期按会议日期换算。time 是原话所在行的时间（让模型抄时间比算毫秒可靠；模型常原样返回「[1:05]」，`parse_time` 先去掉首尾方括号和空白），后端换算并对齐到最近的句子开始，存为 `start_ms`。
 - 校验（`clean_todos`）：无标题的丢弃；owner / project 不在清单里置空（别名换本名）；due_date 不是合法 YYYY-MM-DD 置空；字段缺失容错。结果写入 `summary` 和 `todos_json`（每项 `index`（生成时的下标）、`memo_id: null`）。重新生成时纪要直接覆盖；待办由 `merge_todos` 合并：旧列表中 memo_id 非空的项原样保留在前，新待办中标题与保留项规范化后（去首尾空白与标点、忽略大小写）相同的丢弃，其余追加，整体重新编 `index`（前端按新列表的 index 调用转任务，所以仍然对得上）。
 - 长会议：逐句文字超过 `MINUTES_CHUNK_CHARS`（12000 字符，按字符数近似 token）时按时间顺序切段（不拆句），每段单独总结，再用 `prompts::MEETING_MERGE` 合并各段纪要；各段待办直接拼接后统一编号。ai.rs 没有上下文长度设置，所以用常量。请求超时 180 秒（其他 AI 功能 30 秒）。
 - `meeting_todo_to_memo(meeting_id, index, overrides?)`：建 type = task、status = todo、渠道「会议」的条目；提出人 / 项目按清单名称映射为 person_id / project_id，due_date 照填；内容为待办说明 +「来自会议《标题》 m:ss」+ 引用原话。overrides `{title, person_id, project_id, due_date}` 整组覆盖。建条目和回写 memo_id 在同一事务；已有 memo_id 且条目还在时直接返回该条目（条目被删了则重新创建）。批量由前端逐项调用。
 - 前端（`MeetingDetail.vue` 右侧）：「生成纪要」/「重新生成」（覆盖前确认，提示已转为任务的待办会保留），生成中 loading；纪要用 `MdView` 渲染；待办显示标题、负责人、项目、截止和原话，点原话从 start_ms 播放；「编辑」可改标题、负责人（DictSelect）、项目、截止日期后「转为任务」，已转换显示「已转为任务 #id」；「全部转为任务」。转换后 `meetingLive.memos` 自增，`MemoList` 据此刷新列表与计数。封装：`meetingSummarize`、`meetingTodoToMemo`；纯函数 `parseTodos`、`todoDraft`。
-- 测试：`meeting.rs` 覆盖显示名与时间格式、分段、AI 输出校验、mock AI 的完整总结（单段与多段合并）、重新生成保留已转换待办并去重、状态拒绝、转任务的字段映射 / 来源文本 / memo_id 回写 / 幂等 / overrides；`tests/meeting.test.ts` 覆盖 `parseTodos`、`todoDraft`。
+- 测试：`meeting.rs` 覆盖显示名与时间格式、分段、AI 输出校验、mock AI 的完整总结（单段与多段合并）、重新生成保留已转换待办并去重、状态拒绝、转任务的字段映射 / 来源文本 / memo_id 回写 / 幂等 / overrides；`tests/meeting.test.ts` 覆盖 `parseTodos`、`todoDraft`、`canAdopt`。
 
 ### 19.8 构建依赖：sherpa-onnx 预编译库
 

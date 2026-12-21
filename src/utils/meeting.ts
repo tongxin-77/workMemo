@@ -17,6 +17,11 @@ export function fmtMs(ms: number): string {
   return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
 }
 
+/** 列表里有录音中的会议时是否接上：busy 为前端已有录音或正在开始录音，recordingId 为后端实际在录的会议 */
+export function canAdopt(id: number, s: { busy: boolean; recordingId: number | null }): boolean {
+  return !s.busy && s.recordingId === id;
+}
+
 /** 新建会议的默认标题：会议 YYYY-MM-DD HH:mm */
 export function defaultTitle(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");

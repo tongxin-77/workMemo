@@ -2,9 +2,9 @@
 import { nextTick, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import DictSelect from "./DictSelect.vue";
-import { dict, meetingDelete, meetingList, meetingRename, meetingStart, type Meeting } from "../api";
+import { dict, meetingDelete, meetingList, meetingRecordingId, meetingRename, meetingStart, type Meeting } from "../api";
 import { adopt, beginRecording, meetingLive, meetingNav, rec } from "../utils/meetingState";
-import { defaultTitle, fmtMs, fmtStarted, statusText } from "../utils/meeting";
+import { canAdopt, defaultTitle, fmtMs, fmtStarted, statusText } from "../utils/meeting";
 
 /** 会议列表（按开始时间倒序，后端已排好）与新建会议 */
 const props = defineProps<{ ready: boolean }>();
@@ -16,10 +16,16 @@ async function load() {
     list.value = await meetingList();
     // 界面重新加载等情况下 store 丢了，而后端仍在录音：接上
     const cur = list.value.find((m) => m.status === "recording");
-    if (cur && !rec.meeting) await adopt(cur);
+    if (cur) await tryAdopt(cur);
   } catch (e) {
     ElMessage.error(String(e));
   }
+}
+
+/** 正在开始录音时，库里已有这条 recording 记录但可能随后失败被删：不接；接之前向后端确认确实在录这场会议 */
+async function tryAdopt(m: Meeting) {
+  const recordingId = await meetingRecordingId();
+  if (canAdopt(m.id, { busy: !!rec.meeting || form.busy, recordingId })) await adopt(m);
 }
 watch(() => meetingLive.changed, load);
 onMounted(load);
@@ -28,7 +34,7 @@ const projectName = (id: number | null) => dict.project.find((p) => p.id === id)
 
 function open(m: Meeting) {
   if (m.status !== "recording") meetingNav.detailId = m.id;
-  else if (!rec.meeting) adopt(m).catch((e) => ElMessage.error(String(e)));
+  else tryAdopt(m).catch((e) => ElMessage.error(String(e)));
 }
 
 async function rename(m: Meeting) {

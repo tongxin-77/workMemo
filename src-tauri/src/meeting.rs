@@ -215,7 +215,7 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
 }
 
 /// 用离线分离结果校正会议的说话人（算法见 diarize::plan）：在一个事务里重建 meeting_speaker、改写 meeting_segment.speaker_idx。
-/// 出错（包括没有分离结果）时什么都不改；没有片段时也不改。返回校正后的说话人数
+/// 出错时什么都不改；没有片段、或分离没有分出任何说话段（保留实时标签）时也不改，返回 0。返回校正后的说话人数
 pub fn apply_correction(conn: &Connection, id: i64, turns: &[diarize::Turn]) -> Result<usize, String> {
     let e = |e: rusqlite::Error| e.to_string();
     let tx = conn.unchecked_transaction().map_err(e)?;
@@ -226,7 +226,7 @@ pub fn apply_correction(conn: &Connection, id: i64, turns: &[diarize::Turn]) -> 
         .map_err(e)?
         .collect::<Result<_, _>>()
         .map_err(e)?;
-    if segs.is_empty() {
+    if segs.is_empty() || turns.is_empty() {
         return Ok(0);
     }
     let old: Vec<diarize::OldSpeaker> = tx
@@ -306,9 +306,9 @@ pub fn fmt_ms(ms: i64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// 「m:ss」/「h:mm:ss」→ 毫秒；格式不对返回 None
+/// 「m:ss」/「h:mm:ss」→ 毫秒（容忍转写里的「[m:ss]」写法：先去掉首尾方括号与空白）；格式不对返回 None
 pub fn parse_time(s: &str) -> Option<i64> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
+    let parts: Vec<&str> = s.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace()).split(':').collect();
     if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
         return None;
     }
@@ -406,16 +406,16 @@ fn meeting_date(conn: &Connection, started_at: &str) -> Result<String, String> {
     })
 }
 
-/// 生成纪要与待办并写库（覆盖纪要；待办见 merge_todos）；锁不跨 await。只有 done 的会议可以总结
+/// 生成纪要与待办并写库（覆盖纪要；待办见 merge_todos）；锁不跨 await。done 的会议可以总结，
+/// failed（校正失败）的会议实时标签还在，有转写文字也可以总结
 pub async fn summarize(db: &Db, cfg: &AiConfig, id: i64) -> Result<Meeting, String> {
     let (date, lines, dict, starts) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let d = detail(&conn, id)?;
         match d.meeting.status.as_str() {
-            "done" => {}
             "recording" => return Err("会议正在录音，结束后才能生成纪要".into()),
             "processing" => return Err("会议正在校正说话人，完成后才能生成纪要".into()),
-            _ => return Err("会议处理失败，不能生成纪要；可先重新校正说话人".into()),
+            _ => {} // done / failed
         }
         if d.segments.is_empty() {
             return Err("这场会议没有转写出文字，无法生成纪要".into());
@@ -769,16 +769,14 @@ fn start(app: &AppHandle, title: &str, project_id: Option<i64>, speaker_count: O
     Ok(m)
 }
 
-/// 后台线程：离线分离整段录音并校正实时标签。成功设为 done 并推送 meeting://corrected；
-/// 失败设为 failed，实时标签、录音和文字都不动。最后推送 meeting://state（done / failed，失败原因在 reason）
+/// 后台线程：离线分离整段录音并校正实时标签。成功（或没有分出说话段，保留实时标签）设为 done 并推送 meeting://corrected；
+/// 失败设为 failed，实时标签、录音和文字都不动（仍可生成纪要）。最后推送 meeting://state（done / failed，失败原因在 reason）
 fn spawn_correction(app: AppHandle, id: i64) {
     let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status: "processing", reason: String::new(), progress: Some(0.0) });
     std::thread::spawn(move || {
-        let r = correct(&app, id);
+        let turns = correct(&app, id);
+        let r = lock(&app.state::<Db>()).and_then(|conn| settle_correction(&conn, id, turns));
         let status = if r.is_ok() { "done" } else { "failed" };
-        if let Ok(conn) = lock(&app.state::<Db>()) {
-            let _ = conn.execute("UPDATE meeting SET status = ?2 WHERE id = ?1", params![id, status]);
-        }
         if r.is_ok() {
             let _ = app.emit("meeting://corrected", CorrectedPayload { meeting_id: id });
         }
@@ -786,7 +784,8 @@ fn spawn_correction(app: AppHandle, id: i64) {
     });
 }
 
-fn correct(app: &AppHandle, id: i64) -> Result<(), String> {
+/// 离线分离整段录音，返回说话段（写库见 settle_correction）；没有转写文字时不分离，返回空
+fn correct(app: &AppHandle, id: i64) -> Result<Vec<diarize::Turn>, String> {
     let db = app.state::<Db>();
     let (m, n): (Meeting, i64) = {
         let conn = lock(&db)?;
@@ -794,18 +793,25 @@ fn correct(app: &AppHandle, id: i64) -> Result<(), String> {
         (get(&conn, id)?, n)
     };
     if n == 0 {
-        return Ok(()); // 没有转写文字，不用校正
+        return Ok(Vec::new()); // 没有转写文字，不用校正
     }
     let paths = models::model_paths(&models::root_of_app(app)?)?;
     let samples = read_wav(&wav_path(&dir_of_app(app)?, &m.audio_file).ok_or("录音文件名无效")?)?;
     let mut last = Instant::now();
-    let turns = diarize::run(&paths, &samples, m.speaker_count, diarize::CLUSTER_THRESHOLD, &mut |p| {
+    diarize::run(&paths, &samples, m.speaker_count, diarize::CLUSTER_THRESHOLD, &mut |p| {
         if last.elapsed() >= PROGRESS_EVERY {
             last = Instant::now();
             let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status: "processing", reason: String::new(), progress: Some(p) });
         }
-    })?;
-    apply_correction(&*lock(&db)?, id, &turns).map(|_| ())
+    })
+}
+
+/// 校正结束：分离结果写库（apply_correction），成功或没有分出说话段（保留实时标签）设为 done，出错设为 failed（实时标签不动）
+pub fn settle_correction(conn: &Connection, id: i64, turns: Result<Vec<diarize::Turn>, String>) -> Result<(), String> {
+    let r = turns.and_then(|t| apply_correction(conn, id, &t).map(|_| ()));
+    let status = if r.is_ok() { "done" } else { "failed" };
+    conn.execute("UPDATE meeting SET status = ?2 WHERE id = ?1", params![id, status]).map_err(|e| e.to_string())?;
+    r
 }
 
 /// 停止录音（等 VAD 剩余音频识别完），会议转为 processing 并在后台做离线校正
@@ -818,12 +824,17 @@ fn stop(app: &AppHandle, id: i64) -> Result<Meeting, String> {
             Ok(m)
         }
         Err(e) => {
-            if get(&*lock(&db)?, id)?.status == "recording" {
-                finish(&*lock(&db)?, id, 0, "failed")?;
-            }
+            mark_failed(&*lock(&db)?, id)?;
             Err(e)
         }
     }
+}
+
+/// 停止出错：仍在录音中的会议标为 failed、时长 0。条件更新，不覆盖另一个 stop 已写入的 processing 与时长
+fn mark_failed(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(&format!("UPDATE meeting SET ended_at = {NOW}, duration_ms = 0, status = 'failed' WHERE id = ?1 AND status = 'recording'"), [id])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// 重新做离线校正（例如用户填了正确的参会人数）：speaker_count 覆盖已存的人数（None 为自动判断）。
@@ -858,6 +869,12 @@ pub async fn meeting_start(app: AppHandle, title: String, project_id: Option<i64
 #[tauri::command]
 pub async fn meeting_stop(app: AppHandle, id: i64) -> Result<Meeting, String> {
     tauri::async_runtime::spawn_blocking(move || stop(&app, id)).await.map_err(|e| e.to_string())?
+}
+
+/// 后端实际在录音的会议 id（没有为 None）：前端接上录音前确认。开始录音时会短暂持锁，放到异步命令里不卡界面
+#[tauri::command]
+pub async fn meeting_recording_id(rec: State<'_, Recorder>) -> Result<Option<i64>, String> {
+    Ok(rec.current())
 }
 
 #[tauri::command]
@@ -1118,8 +1135,8 @@ mod store_tests {
         add_segment(&c, other.id, &u(0, 1000, "别的", Some(0))).unwrap();
         let before = (seg_rows(&c, m.id), speaker_rows(&c, m.id));
 
-        // 失败（没有分离结果）：什么都不改
-        assert!(apply_correction(&c, m.id, &[]).is_err());
+        // 没有分离结果：保留实时标签，什么都不改
+        assert_eq!(apply_correction(&c, m.id, &[]).unwrap(), 0);
         assert_eq!((seg_rows(&c, m.id), speaker_rows(&c, m.id)), before);
 
         let t = |s, e, speaker| diarize::Turn { start_ms: s, end_ms: e, speaker };
@@ -1131,6 +1148,42 @@ mod store_tests {
         // 没有片段：不动
         let empty = create(&c, "空会", None, None).unwrap();
         assert_eq!(apply_correction(&c, empty.id, &[t(0, 1000, 0)]).unwrap(), 0);
+    }
+
+    #[test]
+    fn settle_correction_keeps_live_labels_when_no_turns_or_error() {
+        let c = conn();
+        let m = create(&c, "周会", None, None).unwrap();
+        add_speaker(&c, m.id, 0, &speaker_label(0)).unwrap();
+        let u = |s, e, t: &str, sp| transcribe::Utterance { start_ms: s, end_ms: e, text: t.into(), speaker_idx: sp, new_speaker: false };
+        add_segment(&c, m.id, &u(0, 2000, "第一句", Some(0))).unwrap();
+        finish(&c, m.id, 2000, "processing").unwrap();
+        let before = (seg_rows(&c, m.id), speaker_rows(&c, m.id));
+        // 没有分出任何说话段：保留实时标签，算完成
+        settle_correction(&c, m.id, Ok(Vec::new())).unwrap();
+        assert_eq!(get(&c, m.id).unwrap().status, "done");
+        assert_eq!((seg_rows(&c, m.id), speaker_rows(&c, m.id)), before);
+        // 其他错误（如模型缺失）：failed，标签不动
+        assert!(settle_correction(&c, m.id, Err("模型缺失".into())).is_err());
+        assert_eq!(get(&c, m.id).unwrap().status, "failed");
+        assert_eq!((seg_rows(&c, m.id), speaker_rows(&c, m.id)), before);
+    }
+
+    #[test]
+    fn stop_error_does_not_overwrite_newer_state() {
+        let c = conn();
+        let m = create(&c, "周会", None, None).unwrap();
+        // 另一个 stop 已经写入 processing 与时长
+        finish(&c, m.id, 5000, "processing").unwrap();
+        mark_failed(&c, m.id).unwrap();
+        let g = get(&c, m.id).unwrap();
+        assert_eq!((g.status.as_str(), g.duration_ms), ("processing", 5000));
+        // 仍在录音中的才标为 failed
+        let r = create(&c, "x", None, None).unwrap();
+        mark_failed(&c, r.id).unwrap();
+        let g = get(&c, r.id).unwrap();
+        assert_eq!((g.status.as_str(), g.duration_ms), ("failed", 0));
+        assert!(g.ended_at.is_some());
     }
 
     /// 端到端：实时转写四人样例 → 手动关联人员 → 离线分离校正。
@@ -1210,7 +1263,9 @@ mod store_tests {
     fn transcript_lines_use_person_name_and_time() {
         assert_eq!((fmt_ms(0), fmt_ms(65_999), fmt_ms(3_725_000), fmt_ms(-5)), ("0:00".into(), "1:05".into(), "1:02:05".into(), "0:00".into()));
         assert_eq!((parse_time("1:05"), parse_time("1:02:05"), parse_time(" 0:00 ")), (Some(65_000), Some(3_725_000), Some(0)));
-        for bad in ["", "65", "1:5x", "1:60", "1:60:00", "1::05", "a:bc", "1:2:3:4"] {
+        // AI 常原样返回转写里的「[m:ss]」
+        assert_eq!((parse_time("[1:05]"), parse_time(" 1:05 "), parse_time("[01:02:03]"), parse_time(" [ 0:07 ] ")), (Some(65_000), Some(65_000), Some(3_723_000), Some(7_000)));
+        for bad in ["", "65", "1:5x", "1:60", "1:60:00", "1::05", "a:bc", "1:2:3:4", "[]", "[1:5x]", "[1:60]", "[[1:05]x", "1:05 [张三]"] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }
         let people = vec![dict_item(7, "张三", ""), dict_item(8, "停用的人", "")];
@@ -1307,20 +1362,28 @@ mod store_tests {
     }
 
     #[test]
-    fn summarize_rejects_unless_done() {
+    fn summarize_rejects_while_busy_or_empty() {
         let c = conn();
         let m = done_meeting(&c);
         let db: Db = std::sync::Mutex::new(c);
         let srv = crate::mock::serve(|_| (500, serde_json::json!({})));
-        for (st, want) in [("recording", "录音"), ("processing", "校正"), ("failed", "失败")] {
+        for (st, want) in [("recording", "录音"), ("processing", "校正")] {
             db.lock().unwrap().execute("UPDATE meeting SET status = ?2 WHERE id = ?1", params![m.id, st]).unwrap();
             let e = run(summarize(&db, &ai_cfg(&srv.base), m.id)).unwrap_err();
             assert!(e.contains(want), "{st}: {e}");
         }
         assert_eq!(srv.reqs().len(), 0, "没有发请求");
-        let empty = create(&db.lock().unwrap(), "空会", None, None).unwrap();
-        finish(&db.lock().unwrap(), empty.id, 0, "done").unwrap();
-        assert!(run(summarize(&db, &ai_cfg(&srv.base), empty.id)).unwrap_err().contains("没有转写"));
+        for st in ["done", "failed"] {
+            let empty = create(&db.lock().unwrap(), "空会", None, None).unwrap();
+            finish(&db.lock().unwrap(), empty.id, 0, st).unwrap();
+            assert!(run(summarize(&db, &ai_cfg(&srv.base), empty.id)).unwrap_err().contains("没有转写"), "{st}");
+        }
+        assert_eq!(srv.reqs().len(), 0, "没有片段时不发请求");
+        // 校正失败但实时标签还在：可以生成纪要（这里 mock 返回 500，只验证请求已发出）
+        db.lock().unwrap().execute("UPDATE meeting SET status = 'failed' WHERE id = ?1", [m.id]).unwrap();
+        let e = run(summarize(&db, &ai_cfg(&srv.base), m.id)).unwrap_err();
+        assert!(!e.contains("处理失败"), "{e}");
+        assert_eq!(srv.reqs().len(), 1, "failed 且有片段时发出请求");
     }
 
     #[test]

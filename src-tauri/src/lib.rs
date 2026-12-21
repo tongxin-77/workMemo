@@ -245,6 +245,7 @@ pub fn run() {
             meeting::meeting_start,
             meeting::meeting_stop,
             meeting::meeting_list,
+            meeting::meeting_recording_id,
             meeting::meeting_get,
             meeting::meeting_rename,
             meeting::meeting_delete,

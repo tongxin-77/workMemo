@@ -1,7 +1,7 @@
 // 会议页的纯函数（第 19 节）。运行：npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SPEAKER_HUES, currentIndex, defaultTitle, fmtMs, fmtStarted, levelPct, parseTodos, speakerHue, speakerName, statusText, todoDraft } from "../src/utils/meeting.ts";
+import { SPEAKER_HUES, canAdopt, currentIndex, defaultTitle, fmtMs, fmtStarted, levelPct, parseTodos, speakerHue, speakerName, statusText, todoDraft } from "../src/utils/meeting.ts";
 
 test("说话人颜色：相邻说话人颜色不同，按 idx 循环，无说话人为 null", () => {
   const n = SPEAKER_HUES.length;
@@ -93,4 +93,11 @@ test("待办编辑副本：负责人、项目按名称找 id，找不到为 null
     project_id: null,
     due_date: null,
   });
+});
+
+test("接上录音：只在空闲且后端确实在录这场会议时接上", () => {
+  assert.equal(canAdopt(5, { busy: false, recordingId: 5 }), true);
+  assert.equal(canAdopt(5, { busy: true, recordingId: 5 }), false, "已有录音或正在开始录音时不接");
+  assert.equal(canAdopt(5, { busy: false, recordingId: null }), false, "后端没在录音（如开始失败、记录已删）");
+  assert.equal(canAdopt(5, { busy: false, recordingId: 6 }), false, "后端在录别的会议");
 });

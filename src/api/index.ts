@@ -530,6 +530,8 @@ export const meetingStop = (id: number) => invoke<Meeting>("meeting_stop", { id 
 export const meetingRediarize = (id: number, speakerCount?: number | null) =>
   invoke<Meeting>("meeting_rediarize", { id, speakerCount });
 export const meetingList = () => invoke<Meeting[]>("meeting_list");
+/** 后端实际在录音的会议 id，没有为 null */
+export const meetingRecordingId = () => invoke<number | null>("meeting_recording_id");
 export const meetingGet = (id: number) => invoke<MeetingDetail>("meeting_get", { id });
 export const meetingRename = (id: number, title: string) => invoke<Meeting>("meeting_rename", { id, title });
 /** 说话人改名 / 关联人员，整场会议生效；label 留空恢复默认「说话人N」，personId 为 null 取消关联 */

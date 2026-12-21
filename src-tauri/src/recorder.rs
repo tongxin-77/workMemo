@@ -3,7 +3,7 @@
 //! 并把 16k 单声道样本交给可选的下游（第 4 步在这里接 VAD + 转写）。同一时间只允许一个录音。
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -25,7 +25,7 @@ pub enum Event {
     Level(f32),
     /// 开头约 3 秒样本全为 0（多为 Windows 隐私设置禁止桌面应用使用麦克风），每次录音最多一次
     Silent,
-    /// 录音流出错（多为麦克风中途断开）：录音循环随后结束，调用方应走正常停止流程保存已录内容
+    /// 录音流出错（多为麦克风中途断开）或写盘出错：录音循环随后结束，调用方应走正常停止流程保存已录内容
     Lost(String),
 }
 
@@ -73,11 +73,11 @@ impl Resampler {
     }
 }
 
-/// 录音线程的处理部分（不依赖设备，便于测试）
-pub struct Pipeline {
+/// 录音线程的处理部分（不依赖设备，便于测试）；W 为写入层（测试可注入会失败的 writer）
+pub struct Pipeline<W: Write + Seek = BufWriter<File>> {
     channels: usize,
     resampler: Resampler,
-    writer: hound::WavWriter<BufWriter<File>>,
+    writer: hound::WavWriter<W>,
     samples: u64,
     level_sum: f64,
     level_n: usize,
@@ -95,7 +95,13 @@ pub fn wav_spec() -> hound::WavSpec {
 impl Pipeline {
     pub fn create(path: &Path, rate: u32, channels: usize, on_event: OnEvent, sink: Option<Sink>) -> Result<Self, String> {
         let writer = hound::WavWriter::create(path, wav_spec()).map_err(|e| format!("创建录音文件失败：{e}"))?;
-        Ok(Self {
+        Ok(Pipeline::new(writer, rate, channels, on_event, sink))
+    }
+}
+
+impl<W: Write + Seek> Pipeline<W> {
+    pub fn new(writer: hound::WavWriter<W>, rate: u32, channels: usize, on_event: OnEvent, sink: Option<Sink>) -> Self {
+        Self {
             channels,
             resampler: Resampler::new(rate, RATE),
             writer,
@@ -107,7 +113,7 @@ impl Pipeline {
             on_event,
             sink,
             buf: Vec::new(),
-        })
+        }
     }
 
     /// 一块交错样本（设备采样率）
@@ -119,6 +125,7 @@ impl Pipeline {
         for &s in &self.buf {
             let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
             self.writer.write_sample(v).map_err(|e| format!("写入录音文件失败：{e}"))?;
+            self.samples += 1;
             self.level_sum += (s as f64) * (s as f64);
             self.level_n += 1;
             if self.level_n == LEVEL_EVERY {
@@ -127,7 +134,6 @@ impl Pipeline {
                 self.level_n = 0;
             }
         }
-        self.samples += self.buf.len() as u64;
         if !self.heard && !self.silent_reported && self.samples >= SILENT_CHECK {
             self.silent_reported = true;
             (self.on_event)(Event::Silent);
@@ -216,22 +222,46 @@ fn run(path: PathBuf, stop: Arc<AtomicBool>, ready: mpsc::SyncSender<Result<(), 
         }
     };
     let _ = ready.send(Ok(()));
+    pump(&mut pipeline, &rx, &stop, &lost, stream);
+    save(pipeline, &path)
+}
+
+/// 写好 wav 头，返回 16k 样本数；写头失败时按文件实际大小修复 wav 头，尽量保留已写入的内容
+fn save<W: Write + Seek>(pipeline: Pipeline<W>, path: &Path) -> Result<u64, String> {
+    pipeline.finish().or_else(|e| crate::meeting::repair_wav(path).map(|bytes| bytes / 2).map_err(|_| e))
+}
+
+/// 录音循环：把通道里的样本交给 pipeline，直到 stop 置位、流出错或写盘出错（都发 Lost）、或通道关闭；
+/// 结束后先 drop(stream) 停止采集，再处理通道里剩下的样本（写盘出错后不再写）
+fn pump<W: Write + Seek, S>(pipeline: &mut Pipeline<W>, rx: &mpsc::Receiver<Vec<f32>>, stop: &AtomicBool, lost: &Mutex<Option<String>>, stream: S) {
+    let mut failed = false;
     while !stop.load(Ordering::Relaxed) {
         if let Some(reason) = lost.lock().ok().and_then(|mut l| l.take()) {
             (pipeline.on_event)(Event::Lost(reason));
             break;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(buf) => pipeline.push(&buf)?,
+            Ok(buf) => {
+                if let Err(e) = pipeline.push(&buf) {
+                    (pipeline.on_event)(Event::Lost(e));
+                    failed = true;
+                    break;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     drop(stream);
-    while let Ok(buf) = rx.try_recv() {
-        pipeline.push(&buf)?;
+    if failed {
+        return;
     }
-    pipeline.finish()
+    while let Ok(buf) = rx.try_recv() {
+        if let Err(e) = pipeline.push(&buf) {
+            eprintln!("{e}"); // 已在停止中，不再发 Lost
+            break;
+        }
+    }
 }
 
 struct Active {
@@ -388,6 +418,62 @@ mod tests {
         assert_eq!(*silent.lock().unwrap(), 0);
         p.finish().unwrap();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 写入层：plan.0 为还能成功写入的次数，用完后失败；plan.1 为 true 时只失败一次
+    struct Flaky {
+        f: File,
+        plan: Arc<Mutex<(usize, bool)>>,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let mut p = self.plan.lock().unwrap();
+            if p.0 == 0 {
+                if p.1 {
+                    p.0 = usize::MAX;
+                }
+                return Err(std::io::Error::other("磁盘已满"));
+            }
+            p.0 -= 1;
+            self.f.write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.f.flush()
+        }
+    }
+
+    impl Seek for Flaky {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.f.seek(pos)
+        }
+    }
+
+    #[test]
+    fn write_error_reports_lost_and_keeps_written_samples() {
+        // once：只有第 2501 次写入失败，finish 正常；否则之后一直失败，finish 也失败，靠修复 wav 头保留已写内容
+        for once in [true, false] {
+            let path = tmp("3.wav");
+            let plan = Arc::new(Mutex::new((usize::MAX, once)));
+            let w = hound::WavWriter::new(Flaky { f: File::create(&path).unwrap(), plan: plan.clone() }, wav_spec()).unwrap();
+            let lost = Arc::new(Mutex::new(Vec::new()));
+            let l2 = lost.clone();
+            let mut p = Pipeline::new(w, RATE, 1, Box::new(move |e| if let Event::Lost(r) = e { l2.lock().unwrap().push(r) }), None);
+            plan.lock().unwrap().0 = 2500;
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..3 {
+                tx.send(vec![0.1f32; 1600]).unwrap();
+            }
+            drop(tx);
+            pump(&mut p, &rx, &AtomicBool::new(false), &Mutex::new(None), ());
+            let l = lost.lock().unwrap().clone();
+            assert_eq!(l.len(), 1, "once={once}：写盘出错发 Lost");
+            assert!(l[0].contains("写入录音文件失败"), "{l:?}");
+            assert_eq!(save(p, &path).unwrap(), 2500, "once={once}：按实际写入的样本数");
+            let r = hound::WavReader::open(&path).unwrap();
+            assert_eq!((r.spec(), r.len()), (wav_spec(), 2500), "once={once}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 
     #[test]

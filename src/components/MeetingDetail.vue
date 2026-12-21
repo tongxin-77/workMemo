@@ -244,12 +244,12 @@ async function convertAll() {
         <section class="mcard">
           <div class="sum-h">
             <h3>纪要和待办</h3>
-            <button class="btn sm" :class="hasMinutes ? 'ghost' : 'primary'" :disabled="m.status !== 'done' || summarizing === id" @click="summarize">
+            <button class="btn sm" :class="hasMinutes ? 'ghost' : 'primary'" :disabled="busy || summarizing === id" @click="summarize">
               {{ summarizing === id ? "生成中…" : hasMinutes ? "重新生成" : "生成纪要" }}
             </button>
           </div>
           <p v-if="summarizing === id" class="help">正在把转写文字发给 AI 整理，长会议可能需要一两分钟</p>
-          <p v-else-if="!hasMinutes" class="help">{{ m.status === "done" ? "用 AI 根据转写文字生成纪要和待办（只发送文字，录音不出本机）" : "会议完成后才能生成纪要" }}</p>
+          <p v-else-if="!hasMinutes" class="help">{{ !busy ? "用 AI 根据转写文字生成纪要和待办（只发送文字，录音不出本机）" : "会议完成后才能生成纪要" }}</p>
           <template v-if="hasMinutes">
             <MdView class="sum" :src="m.summary ?? ''" empty="没有纪要" />
             <div class="sum-h todo-h">
