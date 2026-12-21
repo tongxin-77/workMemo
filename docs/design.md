@@ -960,7 +960,7 @@ workMemo/
 - `meeting_start` 先检查 4 个模型都已就绪，否则返回「请先在设置中下载会议转写模型」，不录音。随后在转写工作线程里加载模型，加载失败就删除会议记录并返回错误；成功后才打开麦克风。录音和转写一起成功，或者一起失败。
 - 管线：录音线程把 16k 单声道样本经下游钩子发进通道（只复制，不阻塞），转写工作线程依次处理。sherpa-onnx 的封装类型都标了 Send + Sync，引擎对象仍然只在工作线程里创建和使用。钩子对象 Drop 时关闭通道并 join 工作线程，所以录音线程结束（wav 已 finalize）后会等转写冲刷完，`Recorder::stop` 返回时转写也已结束。核心 `Transcriber` 只吃 PCM，结果经回调传出，可以离线测试。
 - VAD（Silero）：threshold 0.5、min_silence 0.3s、min_speech 0.25s、window 512、max_speech 15s（单句超过就强制切开）。min_silence 用 0.5s 时，样例里不同人之间的短停顿切不开。
-- 识别：每句用 `OfflineRecognizer` + SenseVoice（language auto、use_itn 开），文字为空的丢弃。
+- 识别：每句用 `OfflineRecognizer` + SenseVoice（language auto、use_itn 开），文字为空的丢弃。模型用 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17`（163 MB）。没有用 2025-09-09 的包，因为它由粤语微调模型转换而来，不输出标点，ITN 也不生效（「九点」不会转成「9点」）。2024-07-17 的包有标点和 ITN，英文大小写和准确度更好，2 线程时 RTF 相同。
 - 说话人：时长 ≥ 1s 的句子（以及第一句）用 CAM++ 提取声纹，单位化后交给 `SpeakerEmbeddingManager.search`；相似度 ≥ `SPEAKER_THRESHOLD`（0.6）就归入该说话人，并用累计平均更新其声纹（remove 再 add）；否则新建「说话人N」，同时写入 `meeting_speaker`。不足 1s 的句子沿用上一个说话人。在官方样例 `0-four-speakers-zh.wav` 上，阈值 0.5 分出 3 人，0.55–0.7 都稳定分出 4 人。
 - 推理线程数 `NUM_THREADS = 2`。56.9s 样例的 RTF：1 线程约 0.07–0.10，2 线程约 0.05–0.07，4 线程约 0.04–0.05。2 线程处理 1 小时会议约 3–4 分钟（实时处理绰绰有余），再加线程收益很小，还会和录音、界面抢 CPU。
 - 每句写入 `meeting_segment`（`start_ms` / `end_ms` 相对录音开始），然后推送 `meeting://segment {meetingId, id, startMs, endMs, text, speakerIdx, speakerLabel}`。新建说话人时先推送 `meeting://speaker {meetingId, idx, label}`。前端封装：`onMeetingSegment`、`onMeetingSpeaker`、`onMeetingState`。

@@ -31,7 +31,7 @@ pub const MODELS: [Model; 4] = [
     Model {
         id: "sense-voice",
         name: "语音识别（SenseVoice）",
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
         kind: Kind::TarBz2,
         files: &["model.int8.onnx", "tokens.txt"],
     },
@@ -213,7 +213,7 @@ async fn download_one(client: &reqwest::Client, root: &Path, m: &Model, on_progr
         Kind::TarBz2 => {
             let (root2, part2) = (root.to_path_buf(), part.clone());
             let id = m.id;
-            // 解压 166MB 的 bz2 较耗 CPU，放到阻塞线程
+            // 解压 163MB 的 bz2 较耗 CPU，放到阻塞线程
             tauri::async_runtime::spawn_blocking(move || {
                 let m = MODELS.iter().find(|m| m.id == id).expect("model");
                 let r = install_archive(&root2, m, &part2);
@@ -445,8 +445,8 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, b"x").unwrap();
         };
-        put("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/model.int8.onnx");
-        put("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/tokens.txt");
+        put("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx");
+        put("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt");
         // 名字是 model.onnx 但不在 pyannote 目录里，不应被当成分段模型
         put("other/model.onnx");
         put("silero_vad.onnx");
