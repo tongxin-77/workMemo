@@ -14,6 +14,7 @@ mod prefill;
 mod push;
 mod recorder;
 mod sync;
+mod transcribe;
 mod zentao;
 
 use std::sync::Mutex;

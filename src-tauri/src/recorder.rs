@@ -25,6 +25,8 @@ pub enum Event {
     Level(f32),
     /// 开头约 3 秒样本全为 0（多为 Windows 隐私设置禁止桌面应用使用麦克风），每次录音最多一次
     Silent,
+    /// 录音流出错（多为麦克风中途断开）：录音循环随后结束，调用方应走正常停止流程保存已录内容
+    Lost(String),
 }
 
 pub type OnEvent = Box<dyn FnMut(Event) + Send>;
@@ -153,7 +155,13 @@ fn device_error(e: cpal::Error) -> String {
     }
 }
 
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, tx: mpsc::Sender<Vec<f32>>) -> Result<cpal::Stream, cpal::Error>
+/// 流错误中可以忽略的：默认设备切换后已自动跟随、实时优先级被拒、偶发欠载/溢出
+fn fatal(e: &cpal::Error) -> bool {
+    use cpal::ErrorKind::*;
+    !matches!(e.kind(), DeviceChanged | RealtimeDenied | Xrun)
+}
+
+fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, tx: mpsc::Sender<Vec<f32>>, lost: Arc<Mutex<Option<String>>>) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample,
     f32: FromSample<T>,
@@ -164,7 +172,14 @@ where
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             let _ = tx.send(data.iter().map(|s| s.to_sample::<f32>()).collect());
         },
-        |e| eprintln!("录音流错误：{e}"),
+        move |e| {
+            eprintln!("录音流错误：{e}");
+            if fatal(&e) {
+                if let Ok(mut l) = lost.lock() {
+                    l.get_or_insert_with(|| device_error(e));
+                }
+            }
+        },
         None,
     )
 }
@@ -172,6 +187,7 @@ where
 /// 打开默认输入设备并开始录音；ready 收到 Ok 后进入循环，直到 stop 置位
 fn run(path: PathBuf, stop: Arc<AtomicBool>, ready: mpsc::SyncSender<Result<(), String>>, on_event: OnEvent, sink: Option<Sink>) -> Result<u64, String> {
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    let lost = Arc::new(Mutex::new(None::<String>));
     let opened = (|| {
         let device = cpal::default_host()
             .default_input_device()
@@ -180,10 +196,10 @@ fn run(path: PathBuf, stop: Arc<AtomicBool>, ready: mpsc::SyncSender<Result<(), 
         let (rate, channels) = (supported.sample_rate(), supported.channels() as usize);
         let config = supported.config();
         let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, config, tx),
-            cpal::SampleFormat::I16 => build::<i16>(&device, config, tx),
-            cpal::SampleFormat::I32 => build::<i32>(&device, config, tx),
-            cpal::SampleFormat::U16 => build::<u16>(&device, config, tx),
+            cpal::SampleFormat::F32 => build::<f32>(&device, config, tx, lost.clone()),
+            cpal::SampleFormat::I16 => build::<i16>(&device, config, tx, lost.clone()),
+            cpal::SampleFormat::I32 => build::<i32>(&device, config, tx, lost.clone()),
+            cpal::SampleFormat::U16 => build::<u16>(&device, config, tx, lost.clone()),
             f => return Err(format!("不支持的麦克风采样格式：{f}")),
         }
         .map_err(device_error)?;
@@ -201,6 +217,10 @@ fn run(path: PathBuf, stop: Arc<AtomicBool>, ready: mpsc::SyncSender<Result<(), 
     };
     let _ = ready.send(Ok(()));
     while !stop.load(Ordering::Relaxed) {
+        if let Some(reason) = lost.lock().ok().and_then(|mut l| l.take()) {
+            (pipeline.on_event)(Event::Lost(reason));
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(buf) => pipeline.push(&buf)?,
             Err(RecvTimeoutError::Timeout) => {}
@@ -320,7 +340,7 @@ mod tests {
             &path,
             48_000,
             2,
-            Box::new(move |e| ev.lock().unwrap().push(match e { Event::Level(r) => r, Event::Silent => -1.0 })),
+            Box::new(move |e| ev.lock().unwrap().push(match e { Event::Level(r) => r, Event::Silent | Event::Lost(_) => -1.0 })),
             Some(Box::new(move |s: &[f32]| *fed2.lock().unwrap() += s.len())),
         )
         .unwrap();

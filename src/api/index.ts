@@ -519,7 +519,7 @@ export interface MeetingDetail {
   speakers: MeetingSpeaker[];
   segments: MeetingSegment[];
 }
-/** 新建会议并开始录音（同一时间只能有一个录音） */
+/** 新建会议并开始录音与实时转写（同一时间只能有一个录音；转写模型未就绪时报错且不录音） */
 export const meetingStart = (title: string, projectId?: number | null) => invoke<Meeting>("meeting_start", { title, projectId });
 export const meetingStop = (id: number) => invoke<Meeting>("meeting_stop", { id });
 export const meetingList = () => invoke<Meeting[]>("meeting_list");
@@ -533,6 +533,34 @@ export const onMeetingLevel = (cb: (p: { meetingId: number; rms: number }) => vo
 /** 开头约 3 秒全是 0：多为 Windows 隐私设置禁止了麦克风，提示用户打开 ms-settings:privacy-microphone */
 export const onMeetingSilent = (cb: (p: { meetingId: number }) => void) =>
   listen<{ meetingId: number }>("meeting://silent", (e) => cb(e.payload));
+/** 实时转写的一句（时间相对录音开始，毫秒） */
+export interface MeetingSegmentEvent {
+  meetingId: number;
+  id: number;
+  startMs: number;
+  endMs: number;
+  text: string;
+  speakerIdx: number | null;
+  speakerLabel: string | null;
+}
+/** 实时粗标新建的说话人（label 形如「说话人1」） */
+export interface MeetingSpeakerEvent {
+  meetingId: number;
+  idx: number;
+  label: string;
+}
+/** 录音被动停止（麦克风中途断开），已录内容已按正常停止保存 */
+export interface MeetingStateEvent {
+  meetingId: number;
+  status: "stopped";
+  reason: string;
+}
+export const onMeetingSegment = (cb: (p: MeetingSegmentEvent) => void) =>
+  listen<MeetingSegmentEvent>("meeting://segment", (e) => cb(e.payload));
+export const onMeetingSpeaker = (cb: (p: MeetingSpeakerEvent) => void) =>
+  listen<MeetingSpeakerEvent>("meeting://speaker", (e) => cb(e.payload));
+export const onMeetingState = (cb: (p: MeetingStateEvent) => void) =>
+  listen<MeetingStateEvent>("meeting://state", (e) => cb(e.payload));
 /** <audio> 播放地址（wmrec 协议，支持拖动） */
 export const meetingAudioUrl = (id: number) =>
   /Windows|Android/i.test(navigator.userAgent) ? `http://wmrec.localhost/${id}.wav` : `wmrec://localhost/${id}.wav`;

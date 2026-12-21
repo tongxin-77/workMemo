@@ -106,7 +106,6 @@ pub struct ModelPaths {
     pub embedding: PathBuf,
 }
 
-#[allow(dead_code)]
 pub fn model_paths(root: &Path) -> Result<ModelPaths, String> {
     if let Some(m) = MODELS.iter().find(|m| !is_ready(root, m)) {
         return Err(format!("{}模型未就绪，请先在设置中下载或导入", m.name));

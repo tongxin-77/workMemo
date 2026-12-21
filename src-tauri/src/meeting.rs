@@ -1,5 +1,5 @@
 //! 会议记录：本地录音（recorder.rs）、会议数据（meeting / meeting_speaker / meeting_segment 表）、
-//! 录音播放协议 wmrec（http://wmrec.localhost/<id>.wav，支持 Range）。转写（sherpa-onnx）在后续步骤接入。
+//! 录音播放协议 wmrec（http://wmrec.localhost/<id>.wav，支持 Range）。实时转写与说话人粗标见 transcribe.rs。
 //! 录音文件：<app_data_dir>/meetings/<id>.wav，只在本机。
 
 use std::fs::File;
@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::commands::Db;
 use crate::db::NOW;
 use crate::recorder::{self, Recorder};
+use crate::{models, transcribe};
 
 #[derive(Debug, Serialize)]
 pub struct Meeting {
@@ -131,6 +132,27 @@ pub fn detail(conn: &Connection, id: i64) -> Result<MeetingDetail, String> {
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
     Ok(MeetingDetail { meeting, speakers, segments })
+}
+
+/// 实时粗标的说话人名称，idx 从 0 起
+pub fn speaker_label(idx: i64) -> String {
+    format!("说话人{}", idx + 1)
+}
+
+pub fn add_speaker(conn: &Connection, meeting_id: i64, idx: i64, label: &str) -> Result<(), String> {
+    conn.execute("INSERT INTO meeting_speaker (meeting_id, idx, label) VALUES (?1, ?2, ?3)", params![meeting_id, idx, label])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 写入一句转写，返回片段 id
+pub fn add_segment(conn: &Connection, meeting_id: i64, u: &transcribe::Utterance) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO meeting_segment (meeting_id, start_ms, end_ms, text, speaker_idx) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![meeting_id, u.start_ms, u.end_ms, u.text, u.speaker_idx],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
 }
 
 pub fn rename(conn: &Connection, id: i64, title: &str) -> Result<Meeting, String> {
@@ -304,37 +326,97 @@ struct SilentPayload {
     meeting_id: i64,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentPayload {
+    meeting_id: i64,
+    id: i64,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    speaker_idx: Option<i64>,
+    speaker_label: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpeakerPayload {
+    meeting_id: i64,
+    idx: i64,
+    label: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatePayload {
+    meeting_id: i64,
+    status: &'static str,
+    reason: String,
+}
+
 fn lock<'a>(db: &'a State<'_, Db>) -> Result<std::sync::MutexGuard<'a, Connection>, String> {
     db.lock().map_err(|e| e.to_string())
 }
 
-/// 新建会议并开始录音；电平经 meeting://level 推送，开头约 3 秒全零经 meeting://silent 推送
-#[tauri::command]
-pub fn meeting_start(app: AppHandle, db: State<'_, Db>, rec: State<'_, Recorder>, title: String, project_id: Option<i64>) -> Result<Meeting, String> {
+/// 每句转写：新说话人写 meeting_speaker 并推送 meeting://speaker，片段写 meeting_segment 并推送 meeting://segment
+fn on_utterance(app: &AppHandle, meeting_id: i64, u: transcribe::Utterance) {
+    let db = app.state::<Db>();
+    let Ok(conn) = lock(&db) else { return };
+    let label = u.speaker_idx.map(speaker_label);
+    if let (true, Some(idx), Some(l)) = (u.new_speaker, u.speaker_idx, &label) {
+        if add_speaker(&conn, meeting_id, idx, l).is_ok() {
+            let _ = app.emit("meeting://speaker", SpeakerPayload { meeting_id, idx, label: l.clone() });
+        }
+    }
+    let Ok(id) = add_segment(&conn, meeting_id, &u) else { return };
+    drop(conn);
+    let _ = app.emit(
+        "meeting://segment",
+        SegmentPayload { meeting_id, id, start_ms: u.start_ms, end_ms: u.end_ms, text: u.text, speaker_idx: u.speaker_idx, speaker_label: label },
+    );
+}
+
+fn start(app: &AppHandle, title: &str, project_id: Option<i64>) -> Result<Meeting, String> {
+    let (db, rec) = (app.state::<Db>(), app.state::<Recorder>());
     if rec.current().is_some() {
         return Err("已有会议正在录音，请先停止".into());
     }
-    let dir = dir_of_app(&app)?;
+    let paths = models::model_paths(&models::root_of_app(app)?).map_err(|_| "请先在设置中下载会议转写模型".to_string())?;
+    let dir = dir_of_app(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建录音目录失败：{e}"))?;
-    let m = create(&*lock(&db)?, &title, project_id)?;
-    let (id, emitter) = (m.id, app.clone());
+    let m = create(&*lock(&db)?, title, project_id)?;
+    let id = m.id;
+    let emitter = app.clone();
     let on_event = Box::new(move |e: recorder::Event| {
         let _ = match e {
             recorder::Event::Level(rms) => emitter.emit("meeting://level", LevelPayload { meeting_id: id, rms }),
             recorder::Event::Silent => emitter.emit("meeting://silent", SilentPayload { meeting_id: id }),
+            // 麦克风中途断开：录音线程随后退出，另起线程走正常停止流程（stop 会等录音线程结束）
+            recorder::Event::Lost(reason) => {
+                let app = emitter.clone();
+                std::thread::spawn(move || {
+                    let _ = stop(&app, id);
+                    let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status: "stopped", reason });
+                });
+                Ok(())
+            }
         };
     });
-    // 下游钩子（VAD / 转写）第 4 步接入
-    if let Err(e) = rec.start(id, dir.join(&m.audio_file), on_event, None) {
+    // 录音与转写一起成功或一起失败：先在工作线程加载模型，再打开麦克风
+    let app2 = app.clone();
+    let started = transcribe::spawn(paths, Box::new(move |u| on_utterance(&app2, id, u)))
+        .and_then(|sink| rec.start(id, dir.join(&m.audio_file), on_event, Some(sink)));
+    if let Err(e) = started {
         let _ = lock(&db)?.execute("DELETE FROM meeting WHERE id = ?1", [id]);
         return Err(e);
     }
     Ok(m)
 }
 
-#[tauri::command]
-pub fn meeting_stop(db: State<'_, Db>, rec: State<'_, Recorder>, id: i64) -> Result<Meeting, String> {
-    match rec.stop(id) {
+/// 停止录音（等 VAD 剩余音频识别完）并结束会议
+fn stop(app: &AppHandle, id: i64) -> Result<Meeting, String> {
+    let db = app.state::<Db>();
+    match app.state::<Recorder>().stop(id) {
         Ok(n) => finish(&*lock(&db)?, id, samples_to_ms(n), "done"),
         Err(e) => {
             if get(&*lock(&db)?, id)?.status == "recording" {
@@ -343,6 +425,20 @@ pub fn meeting_stop(db: State<'_, Db>, rec: State<'_, Recorder>, id: i64) -> Res
             Err(e)
         }
     }
+}
+
+/// 新建会议并开始录音与实时转写（需转写模型就绪）。电平经 meeting://level、开头约 3 秒全零经 meeting://silent、
+/// 每句转写经 meeting://segment、新说话人经 meeting://speaker、麦克风中途断开经 meeting://state 推送。
+/// 加载模型、打开麦克风较慢，放到阻塞线程
+#[tauri::command]
+pub async fn meeting_start(app: AppHandle, title: String, project_id: Option<i64>) -> Result<Meeting, String> {
+    tauri::async_runtime::spawn_blocking(move || start(&app, &title, project_id)).await.map_err(|e| e.to_string())?
+}
+
+/// 停止时要等最后一句识别完，放到阻塞线程
+#[tauri::command]
+pub async fn meeting_stop(app: AppHandle, id: i64) -> Result<Meeting, String> {
+    tauri::async_runtime::spawn_blocking(move || stop(&app, id)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -463,6 +559,20 @@ mod store_tests {
         crate::db::delete_dict_item(&c, "project", pid).unwrap();
         assert_eq!(get(&c, m2.id).unwrap().project_id, None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn realtime_speaker_and_segment_rows() {
+        let c = conn();
+        let m = create(&c, "周会", None).unwrap();
+        add_speaker(&c, m.id, 0, &speaker_label(0)).unwrap();
+        let u = |s, e, t: &str, sp| transcribe::Utterance { start_ms: s, end_ms: e, text: t.into(), speaker_idx: sp, new_speaker: false };
+        let a = add_segment(&c, m.id, &u(1200, 3400, "第一句。", Some(0))).unwrap();
+        let b = add_segment(&c, m.id, &u(0, 800, "嗯。", None)).unwrap();
+        assert!(b > a);
+        let d = detail(&c, m.id).unwrap();
+        assert_eq!(d.speakers[0].label, "说话人1");
+        assert_eq!(d.segments.iter().map(|s| (s.id, s.speaker_idx)).collect::<Vec<_>>(), [(b, None), (a, Some(0))]);
     }
 
     #[test]

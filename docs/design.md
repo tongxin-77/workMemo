@@ -932,7 +932,7 @@ workMemo/
 
 ## 19. 会议记录（进行中）
 
-> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。转写与会议页面在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
+> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。第 4 步：实时转写与说话人粗标（`transcribe.rs`，见 19.4）。离线校正与会议页面在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
 
 ### 19.1 数据表（迁移 4 → 5）
 
@@ -946,10 +946,22 @@ workMemo/
 - `meeting_start(title, project_id?)`：插入 status = recording 的会议，然后用 cpal 打开默认输入设备（WASAPI）。打不开时删除该记录，并返回中文错误（找不到设备、系统禁止访问、被独占等）。同一时间只允许一个录音。
 - cpal 回调只把样本转成 f32 发进通道。录音线程依次做这些事：混成单声道，线性插值重采样到 16kHz，用 hound 追加写入 `<app_data_dir>/meetings/<id>.wav`（16k、mono、16-bit PCM），约每 100ms 推送一次 `meeting://level {meetingId, rms}`，最后把 16k 样本交给可选的下游钩子（第 4 步在这里接 VAD 和 ASR）。
 - 麦克风静音检测：如果开头 3 秒的样本全是 0（多半是 Windows 隐私设置禁止桌面应用使用麦克风），推送一次 `meeting://silent {meetingId}`，由前端提示用户打开 `ms-settings:privacy-microphone`。
-- `meeting_stop(id)`：finalize wav，写入 `ended_at`、`duration_ms`，status 设为 done（接入转写后改为 processing）。录音线程出错时 status 设为 failed。
+- `meeting_stop(id)`：finalize wav，等转写线程把 VAD 里剩余的音频识别完，再写入 `ended_at`、`duration_ms`，status 设为 done（第 5 步离线校正时改为 processing）。录音线程出错时 status 设为 failed。`meeting_start` / `meeting_stop` 是 async 命令，阻塞部分放在 `spawn_blocking`。
+- 麦克风中途断开：cpal 报流错误（忽略 DeviceChanged / RealtimeDenied / Xrun）时录音循环推送 `Event::Lost` 并退出，meeting.rs 另起线程按正常停止流程保存已录内容（同 `meeting_stop`），然后推送 `meeting://state {meetingId, status:'stopped', reason}`。
 - 崩溃恢复：hound 只在 finalize 时写入长度字段。应用启动时，把仍为 recording 的会议按文件实际大小改写 RIFF 和 data 块长度（`repair_wav`），再按实际时长设为 done，`ended_at` 取 `started_at` 加上时长；没有可用录音的设为 failed。
 
 ### 19.3 wmrec 协议
 
 - 用 `<audio src="http://wmrec.localhost/<id>.wav">` 播放（`api.meetingAudioUrl`）。只服务 `meetings/<正整数>.wav`，其他路径一律返回 403，文件不存在返回 404。
 - 异步协议，在单独线程里读文件。支持 `Range`（`bytes=a-b`、`bytes=a-`、`bytes=-n`；没有 Range 头按 `bytes=0-` 处理），返回 206 和 `Content-Range`、`Accept-Ranges: bytes`、`Content-Type: audio/wav`，越界返回 416。单次响应最多 2 MB，不把整个文件读进内存。CSP 为 null，不需要放行。
+
+### 19.4 实时转写与说话人粗标（第 4 步）
+
+- `meeting_start` 先检查 4 个模型都已就绪，否则返回「请先在设置中下载会议转写模型」，不录音。随后在转写工作线程里加载模型，加载失败就删除会议记录并返回错误；成功后才打开麦克风。录音和转写一起成功，或者一起失败。
+- 管线：录音线程把 16k 单声道样本经下游钩子发进通道（只复制，不阻塞），转写工作线程依次处理。sherpa-onnx 的封装类型都标了 Send + Sync，引擎对象仍然只在工作线程里创建和使用。钩子对象 Drop 时关闭通道并 join 工作线程，所以录音线程结束（wav 已 finalize）后会等转写冲刷完，`Recorder::stop` 返回时转写也已结束。核心 `Transcriber` 只吃 PCM，结果经回调传出，可以离线测试。
+- VAD（Silero）：threshold 0.5、min_silence 0.3s、min_speech 0.25s、window 512、max_speech 15s（单句超过就强制切开）。min_silence 用 0.5s 时，样例里不同人之间的短停顿切不开。
+- 识别：每句用 `OfflineRecognizer` + SenseVoice（language auto、use_itn 开），文字为空的丢弃。
+- 说话人：时长 ≥ 1s 的句子（以及第一句）用 CAM++ 提取声纹，单位化后交给 `SpeakerEmbeddingManager.search`；相似度 ≥ `SPEAKER_THRESHOLD`（0.6）就归入该说话人，并用累计平均更新其声纹（remove 再 add）；否则新建「说话人N」，同时写入 `meeting_speaker`。不足 1s 的句子沿用上一个说话人。在官方样例 `0-four-speakers-zh.wav` 上，阈值 0.5 分出 3 人，0.55–0.7 都稳定分出 4 人。
+- 推理线程数 `NUM_THREADS = 2`。56.9s 样例的 RTF：1 线程约 0.07–0.10，2 线程约 0.05–0.07，4 线程约 0.04–0.05。2 线程处理 1 小时会议约 3–4 分钟（实时处理绰绰有余），再加线程收益很小，还会和录音、界面抢 CPU。
+- 每句写入 `meeting_segment`（`start_ms` / `end_ms` 相对录音开始），然后推送 `meeting://segment {meetingId, id, startMs, endMs, text, speakerIdx, speakerLabel}`。新建说话人时先推送 `meeting://speaker {meetingId, idx, label}`。前端封装：`onMeetingSegment`、`onMeetingSpeaker`、`onMeetingState`。
+- 测试：`WM_SHERPA_MODELS_ROOT`（models.rs 目录结构的模型根目录）和 `WM_SPEAKER_WAV`（多人样例）没有设置时跳过；`WM_SPEAKER_THRESHOLDS=0.5,0.6` 可以一次比较多个阈值。
