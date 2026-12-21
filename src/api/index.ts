@@ -1,5 +1,6 @@
 import { reactive } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export type MemoType = "task" | "requirement";
 export type MemoStatus = "todo" | "doing" | "done" | "shelved";
@@ -442,6 +443,30 @@ export const mcpStatus = () => invoke<McpStatus>("mcp_status");
 /** claude mcp add --scope user workmemo -- <当前程序> --mcp（已注册则先移除） */
 export const mcpRegister = () => invoke<McpStatus>("mcp_register");
 export const mcpUnregister = () => invoke<McpStatus>("mcp_unregister");
+
+// ---- 会议转写模型：下载 / 手动导入（存到 <app_data_dir>/models） ----
+
+export interface ModelState {
+  id: string;
+  name: string;
+  ready: boolean;
+}
+export interface ModelStatus {
+  dir: string;
+  models: ModelState[];
+}
+export interface ModelProgress {
+  id: string;
+  received: number;
+  /** 服务器未给出大小时为 0 */
+  total: number;
+}
+export const modelStatus = () => invoke<ModelStatus>("model_status");
+/** 依次下载未就绪的模型，进度经 onModelProgress 推送 */
+export const modelDownload = () => invoke<ModelStatus>("model_download");
+/** 从目录导入模型文件，返回导入的模型名称 */
+export const modelImport = (dir: string) => invoke<string[]>("model_import", { dir });
+export const onModelProgress = (cb: (p: ModelProgress) => void) => listen<ModelProgress>("model://progress", (e) => cb(e.payload));
 
 // ---- Agent 对话（3.6，设计文档 5.3 / 第 9 节） ----
 

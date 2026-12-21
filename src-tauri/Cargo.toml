@@ -31,6 +31,11 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["n
 tauri-plugin-process = "2"
 # §15 新开 Claude 会话时选择项目目录
 tauri-plugin-dialog = "2"
+# 会议记录：本地语音转写 + 区分说话人（默认 static feature 静态链接 onnxruntime，不需随包带 DLL）
+sherpa-onnx = "2.0.4"
+# 会议转写模型下载后解压 tar.bz2（bzip2 默认纯 Rust 实现，无需 C 库）
+tar = "0.4"
+bzip2 = "0.6"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

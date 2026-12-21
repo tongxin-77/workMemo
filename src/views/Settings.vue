@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   aiTestConnection,
   feishuTestConnection,
@@ -10,6 +11,10 @@ import {
   mcpRegister,
   mcpStatus,
   mcpUnregister,
+  modelDownload,
+  modelImport,
+  modelStatus,
+  onModelProgress,
   saveSettings,
   VENDORS,
   zentaoListProjects,
@@ -17,6 +22,8 @@ import {
   ZT_PROJECT_STATUS,
   type FeishuTable,
   type McpStatus,
+  type ModelProgress,
+  type ModelStatus,
   type Settings,
   type ZentaoProject,
   type ZentaoProjectInfo,
@@ -136,6 +143,60 @@ const mcpLine = computed(() => {
   return { text: s.health ? `已注册（${s.health}）` : "已注册", cls: "ok" };
 });
 
+/** 会议转写模型：下载 / 手动导入（即时生效，不经过“保存”） */
+const mdl = reactive({ status: null as ModelStatus | null, busy: false, msg: "", bad: false, progress: null as ModelProgress | null });
+async function loadModels() {
+  try {
+    mdl.status = await modelStatus();
+  } catch (e) {
+    Object.assign(mdl, { msg: String(e), bad: true });
+  }
+}
+const unlistenModel = onModelProgress((p) => (mdl.progress = p));
+onBeforeUnmount(() => unlistenModel.then((f) => f()));
+async function downloadModels() {
+  Object.assign(mdl, { busy: true, msg: "", bad: false, progress: null });
+  try {
+    mdl.status = await modelDownload();
+    mdl.msg = "模型已全部就绪";
+  } catch (e) {
+    Object.assign(mdl, { msg: String(e), bad: true });
+    await loadModels();
+  } finally {
+    Object.assign(mdl, { busy: false, progress: null });
+  }
+}
+async function importModels() {
+  let dir: string | string[] | null;
+  try {
+    dir = await openDialog({ directory: true, multiple: false, title: "选择模型所在目录" });
+  } catch (e) {
+    return Object.assign(mdl, { msg: `打开目录选择失败：${e}`, bad: true });
+  }
+  if (typeof dir !== "string" || !dir) return;
+  Object.assign(mdl, { busy: true, msg: "正在导入…", bad: false });
+  try {
+    const names = await modelImport(dir);
+    mdl.msg = names.length ? `已导入：${names.join("、")}` : "模型已全部就绪";
+  } catch (e) {
+    Object.assign(mdl, { msg: String(e), bad: true });
+  } finally {
+    mdl.busy = false;
+    await loadModels();
+  }
+}
+const mb = (n: number) => (n / 1048576).toFixed(1);
+/** 下载中的一行：正在下载 xx 12.3/166.0 MB */
+const mdlProgress = computed(() => {
+  const p = mdl.progress;
+  if (!p) return null;
+  const name = mdl.status?.models.find((m) => m.id === p.id)?.name ?? p.id;
+  return {
+    text: `正在下载${name} ${mb(p.received)}${p.total ? `/${mb(p.total)}` : ""} MB`,
+    pct: p.total ? Math.min(100, Math.floor((p.received * 100) / p.total)) : 0,
+  };
+});
+
 /** 与已保存值比较的快照（不含 vendor） */
 const snapshot = () => {
   const { vendor: _v, ...rest } = form;
@@ -193,6 +254,7 @@ watch(
     loadDict().catch((e) => ElMessage.error(String(e)));
     Object.assign(mcp, { msg: "", bad: false });
     loadMcp();
+    loadModels();
     try {
       const s = await getSettings();
       fill(s);
@@ -511,6 +573,36 @@ const MAP: [keyof FeishuTable, string, string][] = [
             </p>
           </section>
 
+          <!-- 会议转写模型：即时生效，不经过“保存” -->
+          <section class="sec">
+            <div class="sec-h">
+              <h3>会议转写模型</h3>
+              <span class="help">本地语音转写与区分说话人，音频不出本机</span>
+            </div>
+            <dl class="det">
+              <dt>模型目录</dt>
+              <dd class="path" :title="mdl.status?.dir ?? ''">{{ mdl.status?.dir ?? "…" }}</dd>
+              <template v-for="m in mdl.status?.models ?? []" :key="m.id">
+                <dt>{{ m.name }}</dt>
+                <dd :class="m.ready ? 'ok' : ''">{{ m.ready ? "已就绪" : mdl.progress?.id === m.id ? "下载中…" : "未下载" }}</dd>
+              </template>
+            </dl>
+            <div v-if="mdlProgress" class="mdl-prog">
+              <span class="help">{{ mdlProgress.text }}</span>
+              <el-progress :percentage="mdlProgress.pct" :indeterminate="!mdl.progress?.total" :show-text="false" />
+            </div>
+            <div class="mcp-acts">
+              <span class="mcp-msg" :class="{ bad: mdl.bad }" role="status">{{ mdl.msg }}</span>
+              <button class="btn sm" :disabled="mdl.busy" @click="importModels">手动导入目录</button>
+              <button class="btn sm primary" :disabled="mdl.busy || !mdl.status || mdl.status.models.every((m) => m.ready)" @click="downloadModels">
+                {{ mdl.busy && mdl.progress ? "下载中…" : "下载全部" }}
+              </button>
+            </div>
+            <p class="help mcp-help">
+              下载约 200MB（解压后占用约 280MB），从 GitHub 下载，需要能访问 GitHub，或开着系统代理。下载不了时，可在别处下好（官方压缩包解压后的原样结构即可），用“手动导入目录”选中所在目录。
+            </p>
+          </section>
+
           <!-- 关于与更新：即时生效，不经过“保存” -->
           <section class="sec">
             <div class="sec-h"><h3>关于</h3><span class="help">workMemo 备忘录</span></div>
@@ -622,5 +714,6 @@ footer .left { margin-right: auto; }
 .mcp-msg { margin-right: auto; min-width: 0; font-size: 12.5px; color: var(--ink-2); overflow-wrap: anywhere; }
 .mcp-msg.bad { color: var(--red); }
 .mcp-help { margin-top: 10px; line-height: 1.6; }
+.mdl-prog { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
 .ztp-warn { padding: 6px 10px; border-radius: var(--r-sm); background: var(--amber-bg); color: var(--amber); font-size: 12.5px; }
 </style>

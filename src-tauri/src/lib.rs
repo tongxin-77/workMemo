@@ -6,6 +6,8 @@ mod commands;
 mod db;
 mod feishu;
 pub mod mcp;
+mod meeting;
+mod models;
 #[cfg(test)]
 mod mock;
 mod prefill;
@@ -220,6 +222,9 @@ pub fn run() {
             mcp::mcp_status,
             mcp::mcp_register,
             mcp::mcp_unregister,
+            models::model_status,
+            models::model_download,
+            models::model_import,
             is_debug,
         ])
         .run(tauri::generate_context!())
