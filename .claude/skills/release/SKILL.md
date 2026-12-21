@@ -44,7 +44,7 @@ Get-Content "$env:USERPROFILE\.tauri\workmemo.key.pub" -Raw            # 公钥�
    - 更新说明在客户端对话框中按**纯文本**显示，条目写短句，不依赖 Markdown 渲染。
    - 更新文末链接：`[未发布]` 比较 `vX.Y.Z...HEAD`，新增 `[X.Y.Z]` 指向 `releases/tag/vX.Y.Z`。
 3. **版本号**同步改为 X.Y.Z（三处一致）：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（`[package] version`）。`src-tauri/Cargo.lock` 与 `package-lock.json` 中本包的版本在构建 / `npm install` 时随之更新，一并提交。
-4. **构建**（后台运行，较慢）：`npm run tauri build`。`scripts/tauri.mjs` 自动读取私钥与凭据并签名。成功后应有：
+4. **构建**（后台运行，较慢）：`npm run tauri build`。`scripts/tauri.mjs` 自动读取私钥与凭据并签名。首次构建或清理 target 后会下载约 130 MB 的 sherpa-onnx 静态库，直连慢时用代理或预先下载，见 `docs/design.md` 19.8。成功后应有：
    - `src-tauri/target/release/bundle/nsis/workmemo_X.Y.Z_x64-setup.exe`
    - `src-tauri/target/release/bundle/nsis/workmemo_X.Y.Z_x64-setup.exe.sig`（缺失说明未签名，停止并报告）
    - 失败则停止并报告。

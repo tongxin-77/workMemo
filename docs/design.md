@@ -991,8 +991,28 @@ workMemo/
 
 - 只把转写文字发给设置里的 AI 接口（用户已确认），音频不出本机。只有 status = done 的会议可以生成，录音中、校正中、失败都拒绝；没有句子时报错；未配置 AI 时报与其他 AI 功能相同的「AI 未配置…」。
 - `meeting_summarize(id)`：逐句整理成「[m:ss] [说话人] 文字」（关联了人员用人员名，否则用 label，无说话人为「未识别」）。提示词 `ai::prompts::meeting_minutes(会议日期含星期, 清单)`：summary 为「议题 / 结论 / 分歧与待定」三节的 Markdown；todos 每项 `{title, content, owner, project, due_date, quote, time}`，owner / project 只能从启用清单选、选不到留空，相对日期按会议日期换算。time 是原话所在行的时间（让模型抄时间比算毫秒可靠），后端换算并对齐到最近的句子开始，存为 `start_ms`。
-- 校验（`clean_todos`）：无标题的丢弃；owner / project 不在清单里置空（别名换本名）；due_date 不是合法 YYYY-MM-DD 置空；字段缺失容错。结果覆盖写入 `summary` 和 `todos_json`（每项 `index`（生成时的下标）、`memo_id: null`）。
+- 校验（`clean_todos`）：无标题的丢弃；owner / project 不在清单里置空（别名换本名）；due_date 不是合法 YYYY-MM-DD 置空；字段缺失容错。结果写入 `summary` 和 `todos_json`（每项 `index`（生成时的下标）、`memo_id: null`）。重新生成时纪要直接覆盖；待办由 `merge_todos` 合并：旧列表中 memo_id 非空的项原样保留在前，新待办中标题与保留项规范化后（去首尾空白与标点、忽略大小写）相同的丢弃，其余追加，整体重新编 `index`（前端按新列表的 index 调用转任务，所以仍然对得上）。
 - 长会议：逐句文字超过 `MINUTES_CHUNK_CHARS`（12000 字符，按字符数近似 token）时按时间顺序切段（不拆句），每段单独总结，再用 `prompts::MEETING_MERGE` 合并各段纪要；各段待办直接拼接后统一编号。ai.rs 没有上下文长度设置，所以用常量。请求超时 180 秒（其他 AI 功能 30 秒）。
 - `meeting_todo_to_memo(meeting_id, index, overrides?)`：建 type = task、status = todo、渠道「会议」的条目；提出人 / 项目按清单名称映射为 person_id / project_id，due_date 照填；内容为待办说明 +「来自会议《标题》 m:ss」+ 引用原话。overrides `{title, person_id, project_id, due_date}` 整组覆盖。建条目和回写 memo_id 在同一事务；已有 memo_id 且条目还在时直接返回该条目（条目被删了则重新创建）。批量由前端逐项调用。
-- 前端（`MeetingDetail.vue` 右侧）：「生成纪要」/「重新生成」（覆盖前确认），生成中 loading；纪要用 `MdView` 渲染；待办显示标题、负责人、项目、截止和原话，点原话从 start_ms 播放；「编辑」可改标题、负责人（DictSelect）、项目、截止日期后「转为任务」，已转换显示「已转为任务 #id」；「全部转为任务」。转换后 `meetingLive.memos` 自增，`MemoList` 据此刷新列表与计数。封装：`meetingSummarize`、`meetingTodoToMemo`；纯函数 `parseTodos`、`todoDraft`。
-- 测试：`meeting.rs` 覆盖显示名与时间格式、分段、AI 输出校验、mock AI 的完整总结（单段与多段合并）、状态拒绝、转任务的字段映射 / 来源文本 / memo_id 回写 / 幂等 / overrides；`tests/meeting.test.ts` 覆盖 `parseTodos`、`todoDraft`。
+- 前端（`MeetingDetail.vue` 右侧）：「生成纪要」/「重新生成」（覆盖前确认，提示已转为任务的待办会保留），生成中 loading；纪要用 `MdView` 渲染；待办显示标题、负责人、项目、截止和原话，点原话从 start_ms 播放；「编辑」可改标题、负责人（DictSelect）、项目、截止日期后「转为任务」，已转换显示「已转为任务 #id」；「全部转为任务」。转换后 `meetingLive.memos` 自增，`MemoList` 据此刷新列表与计数。封装：`meetingSummarize`、`meetingTodoToMemo`；纯函数 `parseTodos`、`todoDraft`。
+- 测试：`meeting.rs` 覆盖显示名与时间格式、分段、AI 输出校验、mock AI 的完整总结（单段与多段合并）、重新生成保留已转换待办并去重、状态拒绝、转任务的字段映射 / 来源文本 / memo_id 回写 / 幂等 / overrides；`tests/meeting.test.ts` 覆盖 `parseTodos`、`todoDraft`。
+
+### 19.8 构建依赖：sherpa-onnx 预编译库
+
+- `sherpa-onnx` 2.0.4 默认 static feature，`sherpa-onnx-sys` 的 build.rs 在构建时下载预编译静态库：`sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2`（约 130 MB），地址 `https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/<文件名>`。解压缓存在 `src-tauri/target/sherpa-onnx-prebuilt/`（压缩包与解压目录都在这里），已存在 `lib` 目录时不再下载；首次构建或 `cargo clean` / 删除 target 后会重新下载。升级 sherpa-onnx 版本时文件名中的版本号随之变化。
+- 直连 GitHub 很慢时两种办法（build.rs 已核实）：
+  - 走代理：下载用 ureq 并开启 `try_proxy_from_env`，读取 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`（大小写均可）。
+  - 预先下载：设置 `SHERPA_ONNX_ARCHIVE_DIR` 为压缩包所在目录，build.rs 从中复制同名文件（文件名必须与上面一致，找不到时报错，不回退到下载）。另有 `SHERPA_ONNX_LIB_DIR` 可直接指定已解压的 `lib` 目录，跳过下载与解压。
+
+```powershell
+# 方式一：构建时走本机代理（端口按自己的代理改）
+$env:HTTPS_PROXY = "http://127.0.0.1:7897"
+npm run tauri build
+
+# 方式二：先下载压缩包，再交给构建脚本
+$name = "sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\sherpa-onnx-archive" | Out-Null
+curl.exe -L -x http://127.0.0.1:7897 -o "$env:USERPROFILE\sherpa-onnx-archive\$name" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$name"
+$env:SHERPA_ONNX_ARCHIVE_DIR = "$env:USERPROFILE\sherpa-onnx-archive"
+npm run tauri build
+```

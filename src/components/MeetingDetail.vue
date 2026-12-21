@@ -124,7 +124,7 @@ function todoMeta(t: MeetingTodo) {
 async function summarize() {
   if (hasMinutes.value) {
     try {
-      await ElMessageBox.confirm("重新生成会覆盖现有的纪要和待办（已转成的任务不受影响，但不再标记为已转换）。", "重新生成纪要", {
+      await ElMessageBox.confirm("重新生成会覆盖现有的纪要和未转换的待办；已转为任务的待办会保留。", "重新生成纪要", {
         type: "warning",
         confirmButtonText: "重新生成",
         cancelButtonText: "取消",

@@ -380,6 +380,22 @@ pub fn clean_todos(raw: Vec<TodoOut>, dict: &Dict, starts: &[i64]) -> Vec<Todo> 
         .collect()
 }
 
+/// 标题规范化：去掉首尾空白与标点、忽略大小写
+fn norm_title(s: &str) -> String {
+    s.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+}
+
+/// 重新生成时合并待办：旧列表中已转为任务的原样保留在前，与其同名的新待办丢弃，其余追加；整体重新编 index
+pub fn merge_todos(old: Vec<Todo>, new: Vec<Todo>) -> Vec<Todo> {
+    let kept: Vec<Todo> = old.into_iter().filter(|t| t.memo_id.is_some()).collect();
+    let titles: Vec<String> = kept.iter().map(|t| norm_title(&t.title)).collect();
+    kept.into_iter()
+        .chain(new.into_iter().filter(|t| !titles.contains(&norm_title(&t.title))))
+        .enumerate()
+        .map(|(i, t)| Todo { index: i, ..t })
+        .collect()
+}
+
 /// 会议日期（含星期），用于换算「下周五」等相对日期
 fn meeting_date(conn: &Connection, started_at: &str) -> Result<String, String> {
     let date: String = started_at.chars().take(10).collect();
@@ -390,7 +406,7 @@ fn meeting_date(conn: &Connection, started_at: &str) -> Result<String, String> {
     })
 }
 
-/// 生成纪要与待办并写库（覆盖原有的）；锁不跨 await。只有 done 的会议可以总结
+/// 生成纪要与待办并写库（覆盖纪要；待办见 merge_todos）；锁不跨 await。只有 done 的会议可以总结
 pub async fn summarize(db: &Db, cfg: &AiConfig, id: i64) -> Result<Meeting, String> {
     let (date, lines, dict, starts) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -427,8 +443,10 @@ pub async fn summarize(db: &Db, cfg: &AiConfig, id: i64) -> Result<Meeting, Stri
         summaries.pop().unwrap_or_default()
     };
     let todos = clean_todos(raw_todos, &dict, &starts);
-    let json = serde_json::to_string(&todos).map_err(|e| e.to_string())?;
     let conn = db.lock().map_err(|e| e.to_string())?;
+    // 生成期间可能有待办被转为任务，所以在拿锁后再读旧列表
+    let old = get(&conn, id)?.todos_json.and_then(|j| serde_json::from_str::<Vec<Todo>>(&j).ok()).unwrap_or_default();
+    let json = serde_json::to_string(&merge_todos(old, todos)).map_err(|e| e.to_string())?;
     conn.execute("UPDATE meeting SET summary = ?2, todos_json = ?3 WHERE id = ?1", params![id, summary, json]).map_err(|e| e.to_string())?;
     get(&conn, id)
 }
@@ -1371,6 +1389,34 @@ mod store_tests {
         let todos: Vec<Todo> = serde_json::from_str(r.todos_json.as_deref().unwrap()).unwrap();
         assert_eq!(todos.len(), parts, "各段待办拼在一起");
         assert_eq!(todos.iter().map(|t| t.index).collect::<Vec<_>>(), (0..parts).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn resummarize_keeps_converted_todos_and_drops_duplicates() {
+        let c = conn();
+        let m = done_meeting(&c);
+        let db: Db = std::sync::Mutex::new(c);
+        let reply = |todos: serde_json::Value| {
+            let content = serde_json::json!({"summary": "纪要", "todos": todos}).to_string();
+            crate::mock::serve(move |_| (200, serde_json::json!({"choices": [{"message": {"content": content}}]})))
+        };
+        let srv = reply(serde_json::json!([{"title": "报表加一列"}, {"title": "跟进"}]));
+        run(summarize(&db, &ai_cfg(&srv.base), m.id)).unwrap();
+        let a = todo_to_memo(&db.lock().unwrap(), m.id, 0, None).unwrap();
+
+        let srv = reply(serde_json::json!([{"title": " 报表加一列。"}, {"title": "写周报"}]));
+        let r = run(summarize(&db, &ai_cfg(&srv.base), m.id)).unwrap();
+        let todos: Vec<Todo> = serde_json::from_str(r.todos_json.as_deref().unwrap()).unwrap();
+        let got: Vec<_> = todos.iter().map(|t| (t.index, t.title.as_str(), t.memo_id)).collect();
+        assert_eq!(got, vec![(0, "报表加一列", Some(a.id)), (1, "写周报", None)], "已转换的保留在前，同名新待办丢弃，新待办追加");
+
+        let c = db.lock().unwrap();
+        let b = todo_to_memo(&c, m.id, 1, None).unwrap();
+        assert_eq!(b.title, "写周报");
+        assert_ne!(b.id, a.id);
+        assert_eq!(todo_to_memo(&c, m.id, 0, None).unwrap().id, a.id, "已转换的仍指向原任务");
+        let n: i64 = c.query_row("SELECT count(*) FROM memo", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
     }
 
     #[test]
