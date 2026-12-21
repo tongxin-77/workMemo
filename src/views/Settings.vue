@@ -146,8 +146,8 @@ const mcpLine = computed(() => {
 });
 
 /** 会议转写模型：下载 / 手动导入（即时生效，不经过“保存”） */
-// 会议记录功能完成前先隐藏该区块
-const SHOW_MEETING_MODELS = false;
+// 会议页已上线（第 19 节），显示该区块
+const SHOW_MEETING_MODELS = true;
 const mdl = reactive({ status: null as ModelStatus | null, busy: false, msg: "", bad: false, progress: null as ModelProgress | null });
 async function loadModels() {
   try {

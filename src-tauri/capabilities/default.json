@@ -12,6 +12,7 @@
     "clipboard-manager:allow-write-text",
     "opener:allow-open-url",
     "opener:allow-default-urls",
+    { "identifier": "opener:allow-open-url", "allow": [{ "url": "ms-settings:privacy-microphone" }] },
     "updater:default",
     "process:allow-restart",
     "dialog:allow-open"

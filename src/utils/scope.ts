@@ -1,7 +1,7 @@
 import type { ListQuery, MemoStatus, MemoType, QueryFilter } from "../api";
 
-/** 左侧导航（预设范围） */
-export type Scope = "all" | "today" | "questions" | "archive";
+/** 左侧导航（预设范围）；meeting 不是条目范围，主区域换成会议页（第 19 节） */
+export type Scope = "all" | "today" | "questions" | "archive" | "meeting";
 
 const OPEN: MemoStatus[] = ["todo", "doing"];
 

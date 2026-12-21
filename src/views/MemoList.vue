@@ -16,6 +16,8 @@ import ClaudeNewDialog from "../components/ClaudeNewDialog.vue";
 import { claude, loadClaude } from "../utils/claudeState";
 import SyncPreviewDialog from "../components/SyncPreviewDialog.vue";
 import UpdateDialog from "../components/UpdateDialog.vue";
+import MeetingView from "../components/MeetingView.vue";
+import { rec } from "../utils/meetingState";
 import { initUpdater } from "../updater";
 import { afterDone, askHours } from "../utils/hours";
 import { lastSyncText, previewMessage, syncMessage } from "../utils/sync";
@@ -532,6 +534,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
   { key: "today", label: "今日到期", icon: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>' },
   { key: "questions", label: "待确认", icon: '<path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><path d="M10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 14.4v.1"/>' },
   { key: "archive", label: "归档", icon: '<rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5 8.5v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-10M10 12.5h4"/>' },
+  { key: "meeting", label: "会议", icon: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>' },
 ];
 </script>
 
@@ -551,6 +554,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
       >
         <span v-if="s.key === 'today' && stats.over + stats.today" class="n">{{ stats.over + stats.today }}</span>
         <span v-if="s.key === 'questions' && questionCount" class="n ask-n">{{ questionCount }}</span>
+        <span v-if="s.key === 'meeting' && rec.meeting" class="n rec-n" title="正在录音">录音</span>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" v-html="s.icon" />
         {{ s.label }}
       </button>
@@ -577,7 +581,8 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
       <WindowCaps v-if="!agentOpen" />
       <!-- 无系统标题栏：顶栏空白处可拖动、双击最大化/还原（只对带该属性的元素本身生效，按钮和输入框不受影响） -->
       <div class="top" data-tauri-drag-region>
-        <div class="seg view-seg" role="group" aria-label="视图">
+        <h2 v-if="scope === 'meeting'" class="view-seg mt-title" data-tauri-drag-region>会议记录</h2>
+        <div v-else class="seg view-seg" role="group" aria-label="视图">
           <button :aria-pressed="view === 'timeline'" @click="view = 'timeline'">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 4v16" /><circle cx="6" cy="7" r="2" fill="currentColor" /><circle cx="6" cy="17" r="2" fill="currentColor" /><path d="M11 7h9M11 17h7" /></svg>时间线
           </button>
@@ -598,6 +603,9 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
         <button class="btn primary" @click="openCreate">+ 新建</button>
       </div>
 
+      <!-- 第 19 节：「会议」导航时主区域换成会议页 -->
+      <MeetingView v-if="scope === 'meeting'" />
+      <template v-else>
       <div class="quick">
         <div class="quick-in">
           <label for="quickText">{{ ai.configured ? "✨ AI 录入" : "✨ 快速录入" }}</label>
@@ -717,6 +725,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
           <template v-else>{{ view === "timeline" ? "拖动可在组内排序 · 点条目看详情 · 右键更多操作" : "列内拖动排序 · 拖到另一列切换状态 · 右键更多操作" }}</template>
         </span>
       </footer>
+      </template>
     </section>
 
     <AgentPanel v-model="agentOpen" @settings="openSettings" />
@@ -784,6 +793,8 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
 .sync-st.busy i { background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); animation: pulse 1s ease-in-out infinite; }
 @keyframes pulse { 50% { transform: scale(0.6); } }
 .rail .n.ask-n { background: var(--amber-bg); color: var(--amber); }
+.rail .n.rec-n { right: 4px; }
+.mt-title { font: 600 17px var(--font-d); }
 .rail .n { position: absolute; top: 4px; right: 8px; min-width: 16px; padding: 0 4px; border-radius: 8px; font-size: 10px; line-height: 16px; background: var(--red-bg); color: var(--red); }
 
 .main { position: relative; z-index: 1; margin: 12px 12px 12px 0; border-radius: var(--r-lg); background: var(--glass); backdrop-filter: blur(30px) saturate(140%);

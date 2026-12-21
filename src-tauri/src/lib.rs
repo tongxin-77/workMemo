@@ -249,6 +249,7 @@ pub fn run() {
             meeting::meeting_rename,
             meeting::meeting_delete,
             meeting::meeting_rediarize,
+            meeting::meeting_speaker_set,
             is_debug,
         ])
         .run(tauri::generate_context!())

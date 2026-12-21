@@ -532,6 +532,9 @@ export const meetingRediarize = (id: number, speakerCount?: number | null) =>
 export const meetingList = () => invoke<Meeting[]>("meeting_list");
 export const meetingGet = (id: number) => invoke<MeetingDetail>("meeting_get", { id });
 export const meetingRename = (id: number, title: string) => invoke<Meeting>("meeting_rename", { id, title });
+/** 说话人改名 / 关联人员，整场会议生效；label 留空恢复默认「说话人N」，personId 为 null 取消关联 */
+export const meetingSpeakerSet = (meetingId: number, idx: number, label: string | null, personId: number | null) =>
+  invoke<MeetingSpeaker>("meeting_speaker_set", { meetingId, idx, label, personId });
 /** 删除会议记录及录音文件；录音中不能删 */
 export const meetingDelete = (id: number) => invoke<void>("meeting_delete", { id });
 /** 录音约每 100ms 推送一次电平（rms 0..1） */

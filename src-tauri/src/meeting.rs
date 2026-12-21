@@ -179,6 +179,22 @@ pub fn rename(conn: &Connection, id: i64, title: &str) -> Result<Meeting, String
     get(conn, id)
 }
 
+/// 改说话人名称并关联人员，整场会议生效（片段按 speaker_idx 引用说话人）。
+/// label 为空时恢复默认的「说话人N」，person_id 为 None 时取消关联
+pub fn set_speaker(conn: &Connection, meeting_id: i64, idx: i64, label: Option<&str>, person_id: Option<i64>) -> Result<Speaker, String> {
+    let label = label.map(str::trim).filter(|l| !l.is_empty()).map(String::from).unwrap_or_else(|| speaker_label(idx));
+    let n = conn
+        .execute("UPDATE meeting_speaker SET label = ?3, person_id = ?4 WHERE meeting_id = ?1 AND idx = ?2", params![meeting_id, idx, label, person_id])
+        .map_err(|e| if e.to_string().contains("FOREIGN KEY") { "人员不存在".to_string() } else { e.to_string() })?;
+    if n == 0 {
+        return Err("说话人不存在".into());
+    }
+    conn.query_row("SELECT id, idx, label, person_id FROM meeting_speaker WHERE meeting_id = ?1 AND idx = ?2", params![meeting_id, idx], |r| {
+        Ok(Speaker { id: r.get(0)?, idx: r.get(1)?, label: r.get(2)?, person_id: r.get(3)? })
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// 删除会议（说话人、片段由外键级联删除）及其录音文件
 pub fn delete(conn: &Connection, dir: &Path, id: i64) -> Result<(), String> {
     let m = get(conn, id)?;
@@ -590,6 +606,12 @@ pub fn meeting_rename(db: State<'_, Db>, id: i64, title: String) -> Result<Meeti
     rename(&*lock(&db)?, id, &title)
 }
 
+/// 说话人改名 / 关联人员（整场会议生效）
+#[tauri::command]
+pub fn meeting_speaker_set(db: State<'_, Db>, meeting_id: i64, idx: i64, label: Option<String>, person_id: Option<i64>) -> Result<Speaker, String> {
+    set_speaker(&*lock(&db)?, meeting_id, idx, label.as_deref(), person_id)
+}
+
 /// 手动重新校正说话人（后台进行，事件同 meeting_stop）
 #[tauri::command]
 pub fn meeting_rediarize(app: AppHandle, id: i64, speaker_count: Option<i64>) -> Result<Meeting, String> {
@@ -716,6 +738,28 @@ mod store_tests {
         let d = detail(&c, m.id).unwrap();
         assert_eq!(d.speakers[0].label, "说话人1");
         assert_eq!(d.segments.iter().map(|s| (s.id, s.speaker_idx)).collect::<Vec<_>>(), [(b, None), (a, Some(0))]);
+    }
+
+    #[test]
+    fn set_speaker_renames_and_links_person() {
+        let c = conn();
+        let pid = crate::db::ensure_dict_item(&c, "person", "张三").unwrap();
+        let m = create(&c, "周会", None, None).unwrap();
+        let other = create(&c, "别的会", None, None).unwrap();
+        add_speaker(&c, m.id, 0, &speaker_label(0)).unwrap();
+        add_speaker(&c, m.id, 1, &speaker_label(1)).unwrap();
+        add_speaker(&c, other.id, 1, &speaker_label(1)).unwrap();
+
+        let s = set_speaker(&c, m.id, 1, Some(" 产品经理 "), Some(pid)).unwrap();
+        assert_eq!((s.idx, s.label.as_str(), s.person_id), (1, "产品经理", Some(pid)));
+        assert_eq!(speaker_rows(&c, m.id), [(0, "说话人1".into(), None), (1, "产品经理".into(), Some(pid))]);
+        assert_eq!(speaker_rows(&c, other.id), [(1, "说话人2".into(), None)], "别的会议不动");
+        // 名称留空恢复默认，人员为 None 取消关联
+        assert_eq!(set_speaker(&c, m.id, 1, Some("  "), Some(pid)).unwrap().label, "说话人2");
+        assert_eq!(set_speaker(&c, m.id, 1, None, None).unwrap().person_id, None);
+        assert!(set_speaker(&c, m.id, 5, None, None).unwrap_err().contains("说话人不存在"));
+        assert!(set_speaker(&c, m.id, 0, None, Some(9999)).unwrap_err().contains("人员不存在"));
+        assert_eq!(speaker_rows(&c, m.id)[0], (0, "说话人1".into(), None), "失败不改动");
     }
 
     #[test]

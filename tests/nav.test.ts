@@ -66,6 +66,15 @@ test("归档：其他范围排除已归档的，归档范围只看已归档的�
   assert.ok(nav.scopeFits("archive", "shelved"));
 });
 
+test("会议：不是条目范围，点导航清空类型 / 状态预设，任何状态都不会把导航打回全部", () => {
+  assert.deepEqual(nav.scopePreset("meeting"), { type: "", status: "" });
+  assert.ok(nav.scopeFits("meeting", "done"));
+  assert.ok(nav.scopeFits("meeting", "open"));
+  const q = nav.buildQuery("meeting", {}, T)!;
+  assert.equal(q.archived, null);
+  assert.equal(q.has_questions, null);
+});
+
 const mk = (id: number, sort_key: number | null, due_date: string | null = null, archived_at: string | null = null) =>
   ({ id, sort_key, due_date, archived_at, priority: "medium" }) as Memo;
 

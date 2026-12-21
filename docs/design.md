@@ -932,7 +932,7 @@ workMemo/
 
 ## 19. 会议记录（进行中）
 
-> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。第 4 步：实时转写与说话人粗标（`transcribe.rs`，见 19.4）。第 5 步：会后离线说话人分离校正（`diarize.rs`，见 19.5）。会议页面在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
+> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。第 4 步：实时转写与说话人粗标（`transcribe.rs`，见 19.4）。第 5 步：会后离线说话人分离校正（`diarize.rs`，见 19.5）。第 6 步：会议页面（见 19.6），纪要和待办在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
 
 ### 19.1 数据表（迁移 4 → 5）
 
@@ -975,3 +975,14 @@ workMemo/
 - 崩溃恢复：启动时把 status = processing 的会议直接设为 done，保留实时标签。校正是单个事务，中途退出数据仍一致；不自动重跑，是为了避免启动就占满 CPU，以及校正本身导致的崩溃反复出现。需要时用 `meeting_rediarize` 手动重来。
 - 性能（release、2 线程）：56.9s 样例离线分离耗时约 5–7s，RTF 约 0.09–0.13，1 小时会议约 6–8 分钟。整段音频一次读入内存（每小时约 230 MB f32）。
 - 测试：`diarize.rs` 单测覆盖重叠最长、无重叠取最近、重编号、同簇累加、继承投票、不过半不继承、同一旧说话人只继承一次、无结果报错；`meeting.rs` 覆盖事务写库与失败不改动；端到端 `e2e_rediarize_four_speakers`（同 19.4 的环境变量，`WM_DIAR_THRESHOLDS` 可比较阈值）：实时转写样例 → 关联人员并改名 → 模拟把最后一人误并入张三 → 校正后分回 4 人、张三只被一人继承。前端封装：`meetingRediarize`、`onMeetingCorrected`，`MeetingStateEvent` 增加 processing / done / failed 与 progress。
+
+### 19.6 会议页面（第 6 步）
+
+- 入口：左侧导航「会议」（`scope.ts` 的 `meeting`，排在「归档」之后）。选中时主区域换成 `MeetingView.vue`，顶栏保留（视图切换处显示「会议记录」），快速录入、筛选、时间线 / 看板、底栏不显示。录音中导航上显示「录音」小标。
+- `MeetingView.vue`：录音中显示 `MeetingRecorder`，否则显示 `MeetingDetail`（选中某场）或 `MeetingList`。转写模型没有就绪时，在列表上方嵌入引导：「去下载」直接调用 `modelDownload` 并显示进度，「手动导入」选目录调用 `modelImport`；未就绪时「新建会议」不可用。设置里的「会议转写模型」区块同时打开（`SHOW_MEETING_MODELS = true`）。
+- 列表：按开始时间倒序，显示标题、项目、日期、时长、状态（录音中 / 校正中 N% / 完成 / 失败），可重命名、删除（确认后删，录音中和校正中不能删）。新建：标题默认「会议 YYYY-MM-DD HH:mm」，项目可选（DictSelect），参会人数可选（1–100）。
+- 录音中：实时字幕按句追加，句前为说话人标签（颜色由 `utils/meeting.ts` 的 `speakerHue` 按 idx 取色相，经 CSS 变量 `--h` 区分深浅主题），在底部附近时自动滚到底；音量条（rms 按 -60..0 dB 映射）、时长、停止。收到 `meeting://silent` 时提示并可打开 `ms-settings:privacy-microphone`（capabilities 只为这一个地址放行 `opener:allow-open-url`）。收到 `stopped` 时弹出原因并进入详情。
+- 切页面不断录音：录音状态和事件监听放在模块级 store `utils/meetingState.ts`（`rec`、`meetingNav`、`meetingLive`），监听只注册一次、不随组件卸载取消，回到「会议」时直接显示 store 里的字幕。store 丢失（界面重新加载）而库里仍有 recording 的会议时，列表加载时用 `meetingGet` 接上已转写的句子。
+- 详情：标题、时间、时长、状态，校正中显示进度条；`meeting://corrected` 或校正结束后自动重新 `meetingGet`（进度事件只更新进度，不查库）。`<audio>` 用 `meetingAudioUrl`；逐句列表点击跳到该句开始播放，播放时按 `currentIndex`（二分找开始 ≤ t < 结束的句子，句间空隙不高亮）高亮当前句。说话人：改名、关联人员（`meeting_speaker_set`），句子上关联了人员显示人员名；校正中不可编辑。「重新校正」可填人数，调用 `meetingRediarize`。右侧「纪要和待办」为占位。
+- 新命令 `meeting_speaker_set(meeting_id, idx, label?, person_id?)`：改 `meeting_speaker` 一行，整场生效（片段按 speaker_idx 引用）；label 为空恢复默认「说话人N」，person_id 为 null 取消关联；说话人不存在、人员不存在时报错且不改动。前端封装 `meetingSpeakerSet`。
+- 测试：`tests/meeting.test.ts`（说话人颜色、当前播放句、时间格式、状态文字、说话人名、音量条）、`tests/nav.test.ts`（会议导航），`meeting.rs` 单测 `set_speaker_renames_and_links_person`。
