@@ -4,6 +4,18 @@
 
 ## [未发布]
 
+## [0.1.4] - 2026-12-21
+
+### 新增
+
+- 任务支持拖动排序：时间线在组内拖、看板在列内拖；跨列拖动仍为改状态。有关键字搜索或 AI 查询时不能拖
+- 新建或同步进来的任务排在组顶部；同步不会打乱手动排好的顺序
+- 已完成、已搁置的任务可以归档：右键菜单或详情里点「归档」，底栏「归档已完成」一键批量归档
+- 左侧导航新增「归档」，按月分组查看已归档的任务，可以搜索；在这里可以取消归档
+- 设置里可开启「完成 N 天后自动归档」（默认关闭）
+- 已归档任务重新打开（改回待办或进行中）时自动取消归档
+- 已归档任务照常计入日报、周报；MCP 查询默认不返回已归档任务，可用参数打开
+
 ### 变更
 
 - 左侧导航去掉“已完成”，查看已完成请在筛选栏选状态“已完成”
@@ -59,7 +71,8 @@
 - 检查更新
 - 浅色 / 深色主题
 
-[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.3...HEAD
+[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.4
 [0.1.3]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.3
 [0.1.2]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.2
 [0.1.1]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.1
