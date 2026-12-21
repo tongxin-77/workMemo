@@ -499,6 +499,8 @@ export interface Meeting {
   status: MeetingStatus;
   summary: string | null;
   todos_json: string | null;
+  /** 参会人数（离线分离按此聚类），未填为 null 时自动判断 */
+  speaker_count: number | null;
   created_at: string;
 }
 export interface MeetingSpeaker {
@@ -520,8 +522,13 @@ export interface MeetingDetail {
   segments: MeetingSegment[];
 }
 /** 新建会议并开始录音与实时转写（同一时间只能有一个录音；转写模型未就绪时报错且不录音） */
-export const meetingStart = (title: string, projectId?: number | null) => invoke<Meeting>("meeting_start", { title, projectId });
+export const meetingStart = (title: string, projectId?: number | null, speakerCount?: number | null) =>
+  invoke<Meeting>("meeting_start", { title, projectId, speakerCount });
+/** 停止录音；返回时 status 为 processing，离线校正说话人在后台进行（见 onMeetingState / onMeetingCorrected） */
 export const meetingStop = (id: number) => invoke<Meeting>("meeting_stop", { id });
+/** 重新离线校正说话人（如填了正确人数）；speakerCount 覆盖已存人数，null 为自动判断。录音中或校正中报错 */
+export const meetingRediarize = (id: number, speakerCount?: number | null) =>
+  invoke<Meeting>("meeting_rediarize", { id, speakerCount });
 export const meetingList = () => invoke<Meeting[]>("meeting_list");
 export const meetingGet = (id: number) => invoke<MeetingDetail>("meeting_get", { id });
 export const meetingRename = (id: number, title: string) => invoke<Meeting>("meeting_rename", { id, title });
@@ -549,11 +556,15 @@ export interface MeetingSpeakerEvent {
   idx: number;
   label: string;
 }
-/** 录音被动停止（麦克风中途断开），已录内容已按正常停止保存 */
+/**
+ * stopped：录音被动停止（麦克风中途断开），已录内容已按正常停止保存；
+ * processing：离线校正中，progress 0..1（约 500ms 一次）；done / failed：校正结束，失败原因在 reason（实时标签保留）
+ */
 export interface MeetingStateEvent {
   meetingId: number;
-  status: "stopped";
+  status: "stopped" | "processing" | "done" | "failed";
   reason: string;
+  progress?: number;
 }
 export const onMeetingSegment = (cb: (p: MeetingSegmentEvent) => void) =>
   listen<MeetingSegmentEvent>("meeting://segment", (e) => cb(e.payload));
@@ -561,6 +572,9 @@ export const onMeetingSpeaker = (cb: (p: MeetingSpeakerEvent) => void) =>
   listen<MeetingSpeakerEvent>("meeting://speaker", (e) => cb(e.payload));
 export const onMeetingState = (cb: (p: MeetingStateEvent) => void) =>
   listen<MeetingStateEvent>("meeting://state", (e) => cb(e.payload));
+/** 离线校正已写入说话人与片段，重新 meetingGet */
+export const onMeetingCorrected = (cb: (p: { meetingId: number }) => void) =>
+  listen<{ meetingId: number }>("meeting://corrected", (e) => cb(e.payload));
 /** <audio> 播放地址（wmrec 协议，支持拖动） */
 export const meetingAudioUrl = (id: number) =>
   /Windows|Android/i.test(navigator.userAgent) ? `http://wmrec.localhost/${id}.wav` : `wmrec://localhost/${id}.wav`;

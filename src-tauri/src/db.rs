@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS meeting (
                       CHECK (status IN ('recording', 'processing', 'done', 'failed')),
   summary     TEXT,
   todos_json  TEXT,
+  speaker_count INTEGER,
   created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
 );
 CREATE TABLE IF NOT EXISTS meeting_speaker (

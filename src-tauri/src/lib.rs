@@ -4,6 +4,7 @@ mod attach;
 mod claude;
 mod commands;
 mod db;
+mod diarize;
 mod feishu;
 pub mod mcp;
 mod meeting;
@@ -176,7 +177,7 @@ pub fn run() {
             app.manage::<agent::Agent>(Mutex::default());
             app.manage(sync::PendingPlan::default());
             app.manage(recorder::Recorder::default());
-            // 上次异常退出时仍在录音的会议：修复 wav 头并结束
+            // 上次异常退出时仍在录音的会议：修复 wav 头并结束；没校正完的保留实时标签
             let _ = meeting::recover(&app.state::<commands::Db>().lock().unwrap(), &dir.join("meetings"));
             setup_tray(app)?;
             start_due_notifier(app.handle().clone());
@@ -247,6 +248,7 @@ pub fn run() {
             meeting::meeting_get,
             meeting::meeting_rename,
             meeting::meeting_delete,
+            meeting::meeting_rediarize,
             is_debug,
         ])
         .run(tauri::generate_context!())

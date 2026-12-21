@@ -1,10 +1,12 @@
 //! 会议记录：本地录音（recorder.rs）、会议数据（meeting / meeting_speaker / meeting_segment 表）、
-//! 录音播放协议 wmrec（http://wmrec.localhost/<id>.wav，支持 Range）。实时转写与说话人粗标见 transcribe.rs。
+//! 录音播放协议 wmrec（http://wmrec.localhost/<id>.wav，支持 Range）。实时转写与说话人粗标见 transcribe.rs，
+//! 会后离线说话人分离与校正见 diarize.rs。
 //! 录音文件：<app_data_dir>/meetings/<id>.wav，只在本机。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
@@ -14,7 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::commands::Db;
 use crate::db::NOW;
 use crate::recorder::{self, Recorder};
-use crate::{models, transcribe};
+use crate::{diarize, models, transcribe};
 
 #[derive(Debug, Serialize)]
 pub struct Meeting {
@@ -29,6 +31,8 @@ pub struct Meeting {
     pub status: String,
     pub summary: Option<String>,
     pub todos_json: Option<String>,
+    /// 参会人数（用户填写，离线分离按此聚类），未填为 None
+    pub speaker_count: Option<i64>,
     pub created_at: String,
 }
 
@@ -56,7 +60,7 @@ pub struct MeetingDetail {
     pub segments: Vec<Segment>,
 }
 
-const COLUMNS: &str = "id, title, project_id, started_at, ended_at, duration_ms, audio_file, status, summary, todos_json, created_at";
+const COLUMNS: &str = "id, title, project_id, started_at, ended_at, duration_ms, audio_file, status, summary, todos_json, created_at, speaker_count";
 
 fn row_to_meeting(r: &Row) -> rusqlite::Result<Meeting> {
     Ok(Meeting {
@@ -71,6 +75,7 @@ fn row_to_meeting(r: &Row) -> rusqlite::Result<Meeting> {
         summary: r.get(8)?,
         todos_json: r.get(9)?,
         created_at: r.get(10)?,
+        speaker_count: r.get(11)?,
     })
 }
 
@@ -93,16 +98,24 @@ pub fn list(conn: &Connection) -> Result<Vec<Meeting>, String> {
 }
 
 /// 新建一条录音中的会议，录音文件名为 <id>.wav
-pub fn create(conn: &Connection, title: &str, project_id: Option<i64>) -> Result<Meeting, String> {
+pub fn create(conn: &Connection, title: &str, project_id: Option<i64>, speaker_count: Option<i64>) -> Result<Meeting, String> {
     let title = match title.trim() {
         "" => "未命名会议",
         t => t,
     };
-    conn.execute("INSERT INTO meeting (title, project_id) VALUES (?1, ?2)", params![title, project_id])
+    check_count(speaker_count)?;
+    conn.execute("INSERT INTO meeting (title, project_id, speaker_count) VALUES (?1, ?2, ?3)", params![title, project_id, speaker_count])
         .map_err(|e| if e.to_string().contains("FOREIGN KEY") { "项目不存在".to_string() } else { e.to_string() })?;
     let id = conn.last_insert_rowid();
     conn.execute("UPDATE meeting SET audio_file = ?2 WHERE id = ?1", params![id, format!("{id}.wav")]).map_err(|e| e.to_string())?;
     get(conn, id)
+}
+
+fn check_count(n: Option<i64>) -> Result<(), String> {
+    match n {
+        Some(n) if !(1..=100).contains(&n) => Err("参会人数需在 1–100 之间".into()),
+        _ => Ok(()),
+    }
 }
 
 /// 录音结束：写结束时间、时长与状态
@@ -176,6 +189,49 @@ pub fn delete(conn: &Connection, dir: &Path, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- 离线校正
+
+/// 读整段录音（16k / 16-bit 单声道）为 f32
+pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
+    let r = hound::WavReader::open(path).map_err(|e| format!("读取录音失败：{e}"))?;
+    r.into_samples::<i16>().map(|s| s.map(|v| v as f32 / 32768.0)).collect::<Result<_, _>>().map_err(|e| format!("读取录音失败：{e}"))
+}
+
+/// 用离线分离结果校正会议的说话人（算法见 diarize::plan）：在一个事务里重建 meeting_speaker、改写 meeting_segment.speaker_idx。
+/// 出错（包括没有分离结果）时什么都不改；没有片段时也不改。返回校正后的说话人数
+pub fn apply_correction(conn: &Connection, id: i64, turns: &[diarize::Turn]) -> Result<usize, String> {
+    let e = |e: rusqlite::Error| e.to_string();
+    let tx = conn.unchecked_transaction().map_err(e)?;
+    let segs: Vec<diarize::OldSegment> = tx
+        .prepare("SELECT id, start_ms, end_ms, speaker_idx FROM meeting_segment WHERE meeting_id = ?1 ORDER BY start_ms, id")
+        .map_err(e)?
+        .query_map([id], |r| Ok(diarize::OldSegment { id: r.get(0)?, start_ms: r.get(1)?, end_ms: r.get(2)?, speaker_idx: r.get(3)? }))
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)?;
+    if segs.is_empty() {
+        return Ok(0);
+    }
+    let old: Vec<diarize::OldSpeaker> = tx
+        .prepare("SELECT idx, label, person_id FROM meeting_speaker WHERE meeting_id = ?1")
+        .map_err(e)?
+        .query_map([id], |r| Ok(diarize::OldSpeaker { idx: r.get(0)?, label: r.get(1)?, person_id: r.get(2)? }))
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)?;
+    let plan = diarize::plan(&segs, &old, turns, speaker_label)?;
+    tx.execute("DELETE FROM meeting_speaker WHERE meeting_id = ?1", [id]).map_err(e)?;
+    for sp in &plan.speakers {
+        tx.execute("INSERT INTO meeting_speaker (meeting_id, idx, label, person_id) VALUES (?1, ?2, ?3, ?4)", params![id, sp.idx, sp.label, sp.person_id])
+            .map_err(e)?;
+    }
+    for (sid, idx) in &plan.segments {
+        tx.execute("UPDATE meeting_segment SET speaker_idx = ?2 WHERE id = ?1", params![sid, idx]).map_err(e)?;
+    }
+    tx.commit().map_err(e)?;
+    Ok(plan.speakers.len())
+}
+
 // ---------------------------------------------------------------- 崩溃恢复
 
 /// 未 finalize 的 wav（hound 只在 finalize 时写长度）：按文件实际大小改写 RIFF 与 data 块长度，返回 data 字节数
@@ -212,7 +268,9 @@ pub fn repair_wav(path: &Path) -> std::io::Result<u64> {
 }
 
 /// 启动时调用（此时不可能有录音在进行）：上次异常退出留下的 status=recording 会议，
-/// 修复 wav 头后按实际时长改为 done；没有可用录音的改为 failed。返回修复的条数
+/// 修复 wav 头后按实际时长改为 done；没有可用录音的改为 failed。
+/// status=processing（离线校正没做完）的直接改为 done、保留实时标签：校正是单个事务，数据一致；
+/// 不自动重跑，免得启动就占满 CPU，或校正本身导致的崩溃反复出现，需要时用 meeting_rediarize 手动重来。返回修复的条数
 pub fn recover(conn: &Connection, dir: &Path) -> Result<usize, String> {
     let mut st = conn.prepare("SELECT id, audio_file FROM meeting WHERE status = 'recording'").map_err(|e| e.to_string())?;
     let stale: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
@@ -226,7 +284,8 @@ pub fn recover(conn: &Connection, dir: &Path) -> Result<usize, String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok(stale.len())
+    let processing = conn.execute("UPDATE meeting SET status = 'done' WHERE status = 'processing'", []).map_err(|e| e.to_string())?;
+    Ok(stale.len() + processing)
 }
 
 // ---------------------------------------------------------------- wmrec 协议
@@ -352,7 +411,19 @@ struct StatePayload {
     meeting_id: i64,
     status: &'static str,
     reason: String,
+    /// 离线校正进度 0..1（只有 processing 有）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<f32>,
 }
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CorrectedPayload {
+    meeting_id: i64,
+}
+
+/// 离线校正进度最快这么久推送一次
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
 fn lock<'a>(db: &'a State<'_, Db>) -> Result<std::sync::MutexGuard<'a, Connection>, String> {
     db.lock().map_err(|e| e.to_string())
@@ -376,7 +447,7 @@ fn on_utterance(app: &AppHandle, meeting_id: i64, u: transcribe::Utterance) {
     );
 }
 
-fn start(app: &AppHandle, title: &str, project_id: Option<i64>) -> Result<Meeting, String> {
+fn start(app: &AppHandle, title: &str, project_id: Option<i64>, speaker_count: Option<i64>) -> Result<Meeting, String> {
     let (db, rec) = (app.state::<Db>(), app.state::<Recorder>());
     if rec.current().is_some() {
         return Err("已有会议正在录音，请先停止".into());
@@ -384,7 +455,7 @@ fn start(app: &AppHandle, title: &str, project_id: Option<i64>) -> Result<Meetin
     let paths = models::model_paths(&models::root_of_app(app)?).map_err(|_| "请先在设置中下载会议转写模型".to_string())?;
     let dir = dir_of_app(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建录音目录失败：{e}"))?;
-    let m = create(&*lock(&db)?, title, project_id)?;
+    let m = create(&*lock(&db)?, title, project_id, speaker_count)?;
     let id = m.id;
     let emitter = app.clone();
     let on_event = Box::new(move |e: recorder::Event| {
@@ -396,7 +467,7 @@ fn start(app: &AppHandle, title: &str, project_id: Option<i64>) -> Result<Meetin
                 let app = emitter.clone();
                 std::thread::spawn(move || {
                     let _ = stop(&app, id);
-                    let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status: "stopped", reason });
+                    let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status: "stopped", reason, progress: None });
                 });
                 Ok(())
             }
@@ -413,11 +484,54 @@ fn start(app: &AppHandle, title: &str, project_id: Option<i64>) -> Result<Meetin
     Ok(m)
 }
 
-/// 停止录音（等 VAD 剩余音频识别完）并结束会议
+/// 后台线程：离线分离整段录音并校正实时标签。成功设为 done 并推送 meeting://corrected；
+/// 失败设为 failed，实时标签、录音和文字都不动。最后推送 meeting://state（done / failed，失败原因在 reason）
+fn spawn_correction(app: AppHandle, id: i64) {
+    let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status: "processing", reason: String::new(), progress: Some(0.0) });
+    std::thread::spawn(move || {
+        let r = correct(&app, id);
+        let status = if r.is_ok() { "done" } else { "failed" };
+        if let Ok(conn) = lock(&app.state::<Db>()) {
+            let _ = conn.execute("UPDATE meeting SET status = ?2 WHERE id = ?1", params![id, status]);
+        }
+        if r.is_ok() {
+            let _ = app.emit("meeting://corrected", CorrectedPayload { meeting_id: id });
+        }
+        let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status, reason: r.err().unwrap_or_default(), progress: None });
+    });
+}
+
+fn correct(app: &AppHandle, id: i64) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let (m, n): (Meeting, i64) = {
+        let conn = lock(&db)?;
+        let n = conn.query_row("SELECT count(*) FROM meeting_segment WHERE meeting_id = ?1", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        (get(&conn, id)?, n)
+    };
+    if n == 0 {
+        return Ok(()); // 没有转写文字，不用校正
+    }
+    let paths = models::model_paths(&models::root_of_app(app)?)?;
+    let samples = read_wav(&wav_path(&dir_of_app(app)?, &m.audio_file).ok_or("录音文件名无效")?)?;
+    let mut last = Instant::now();
+    let turns = diarize::run(&paths, &samples, m.speaker_count, diarize::CLUSTER_THRESHOLD, &mut |p| {
+        if last.elapsed() >= PROGRESS_EVERY {
+            last = Instant::now();
+            let _ = app.emit("meeting://state", StatePayload { meeting_id: id, status: "processing", reason: String::new(), progress: Some(p) });
+        }
+    })?;
+    apply_correction(&*lock(&db)?, id, &turns).map(|_| ())
+}
+
+/// 停止录音（等 VAD 剩余音频识别完），会议转为 processing 并在后台做离线校正
 fn stop(app: &AppHandle, id: i64) -> Result<Meeting, String> {
     let db = app.state::<Db>();
     match app.state::<Recorder>().stop(id) {
-        Ok(n) => finish(&*lock(&db)?, id, samples_to_ms(n), "done"),
+        Ok(n) => {
+            let m = finish(&*lock(&db)?, id, samples_to_ms(n), "processing")?;
+            spawn_correction(app.clone(), id);
+            Ok(m)
+        }
         Err(e) => {
             if get(&*lock(&db)?, id)?.status == "recording" {
                 finish(&*lock(&db)?, id, 0, "failed")?;
@@ -427,15 +541,35 @@ fn stop(app: &AppHandle, id: i64) -> Result<Meeting, String> {
     }
 }
 
+/// 重新做离线校正（例如用户填了正确的参会人数）：speaker_count 覆盖已存的人数（None 为自动判断）。
+/// 录音中或正在校正时报错
+fn rediarize(app: &AppHandle, id: i64, speaker_count: Option<i64>) -> Result<Meeting, String> {
+    check_count(speaker_count)?;
+    models::model_paths(&models::root_of_app(app)?).map_err(|_| "请先在设置中下载会议转写模型".to_string())?;
+    let db = app.state::<Db>();
+    let conn = lock(&db)?;
+    let n = conn
+        .execute("UPDATE meeting SET status = 'processing', speaker_count = ?2 WHERE id = ?1 AND status IN ('done', 'failed')", params![id, speaker_count])
+        .map_err(|e| e.to_string())?;
+    let m = get(&conn, id)?;
+    if n == 0 {
+        return Err("会议正在录音或校正中，请稍后再试".into());
+    }
+    drop(conn);
+    spawn_correction(app.clone(), id);
+    Ok(m)
+}
+
 /// 新建会议并开始录音与实时转写（需转写模型就绪）。电平经 meeting://level、开头约 3 秒全零经 meeting://silent、
 /// 每句转写经 meeting://segment、新说话人经 meeting://speaker、麦克风中途断开经 meeting://state 推送。
 /// 加载模型、打开麦克风较慢，放到阻塞线程
 #[tauri::command]
-pub async fn meeting_start(app: AppHandle, title: String, project_id: Option<i64>) -> Result<Meeting, String> {
-    tauri::async_runtime::spawn_blocking(move || start(&app, &title, project_id)).await.map_err(|e| e.to_string())?
+pub async fn meeting_start(app: AppHandle, title: String, project_id: Option<i64>, speaker_count: Option<i64>) -> Result<Meeting, String> {
+    tauri::async_runtime::spawn_blocking(move || start(&app, &title, project_id, speaker_count)).await.map_err(|e| e.to_string())?
 }
 
-/// 停止时要等最后一句识别完，放到阻塞线程
+/// 停止时要等最后一句识别完，放到阻塞线程。返回时会议为 processing，离线校正在后台进行：
+/// 进度经 meeting://state {status:'processing', progress}，完成推送 meeting://corrected，最后 meeting://state done / failed
 #[tauri::command]
 pub async fn meeting_stop(app: AppHandle, id: i64) -> Result<Meeting, String> {
     tauri::async_runtime::spawn_blocking(move || stop(&app, id)).await.map_err(|e| e.to_string())?
@@ -456,10 +590,19 @@ pub fn meeting_rename(db: State<'_, Db>, id: i64, title: String) -> Result<Meeti
     rename(&*lock(&db)?, id, &title)
 }
 
+/// 手动重新校正说话人（后台进行，事件同 meeting_stop）
+#[tauri::command]
+pub fn meeting_rediarize(app: AppHandle, id: i64, speaker_count: Option<i64>) -> Result<Meeting, String> {
+    rediarize(&app, id, speaker_count)
+}
+
 #[tauri::command]
 pub fn meeting_delete(app: AppHandle, db: State<'_, Db>, rec: State<'_, Recorder>, id: i64) -> Result<(), String> {
     if rec.current() == Some(id) {
         return Err("会议正在录音，请先停止".into());
+    }
+    if get(&*lock(&db)?, id)?.status == "processing" {
+        return Err("会议正在校正说话人，请稍后再删".into());
     }
     delete(&*lock(&db)?, &dir_of_app(&app)?, id)
 }
@@ -525,11 +668,11 @@ mod store_tests {
         let c = conn();
         let dir = tmp();
         let pid = crate::db::ensure_dict_item(&c, "project", "项目A").unwrap();
-        let m = create(&c, " 周会 ", Some(pid)).unwrap();
+        let m = create(&c, " 周会 ", Some(pid), None).unwrap();
         assert_eq!((m.title.as_str(), m.status.as_str(), m.audio_file.clone(), m.project_id), ("周会", "recording", format!("{}.wav", m.id), Some(pid)));
         assert!(m.ended_at.is_none() && !m.started_at.is_empty() && !m.created_at.is_empty());
-        assert!(create(&c, "x", Some(9999)).unwrap_err().contains("项目不存在"));
-        assert_eq!(create(&c, "  ", None).unwrap().title, "未命名会议");
+        assert!(create(&c, "x", Some(9999), None).unwrap_err().contains("项目不存在"));
+        assert_eq!(create(&c, "  ", None, None).unwrap().title, "未命名会议");
 
         let f = finish(&c, m.id, 61_500, "done").unwrap();
         assert_eq!((f.status.as_str(), f.duration_ms), ("done", 61_500));
@@ -554,7 +697,7 @@ mod store_tests {
         assert_eq!(left, 0, "说话人与片段级联删除");
         assert!(delete(&c, &dir, m.id).is_err());
         // 删除项目：会议的 project_id 置空
-        let m2 = create(&c, "y", Some(pid)).unwrap();
+        let m2 = create(&c, "y", Some(pid), None).unwrap();
         c.execute("DELETE FROM memo", []).unwrap();
         crate::db::delete_dict_item(&c, "project", pid).unwrap();
         assert_eq!(get(&c, m2.id).unwrap().project_id, None);
@@ -564,7 +707,7 @@ mod store_tests {
     #[test]
     fn realtime_speaker_and_segment_rows() {
         let c = conn();
-        let m = create(&c, "周会", None).unwrap();
+        let m = create(&c, "周会", None, None).unwrap();
         add_speaker(&c, m.id, 0, &speaker_label(0)).unwrap();
         let u = |s, e, t: &str, sp| transcribe::Utterance { start_ms: s, end_ms: e, text: t.into(), speaker_idx: sp, new_speaker: false };
         let a = add_segment(&c, m.id, &u(1200, 3400, "第一句。", Some(0))).unwrap();
@@ -580,7 +723,7 @@ mod store_tests {
         let c = conn();
         let dir = tmp();
         // 模拟异常退出：wav 头的长度还是占位的 0，末尾还有半个样本
-        let m = create(&c, "崩溃的会", None).unwrap();
+        let m = create(&c, "崩溃的会", None, None).unwrap();
         let path = dir.join(&m.audio_file);
         write_wav(&path, 24_000);
         let mut b = std::fs::read(&path).unwrap();
@@ -590,12 +733,15 @@ mod store_tests {
         b.push(7);
         std::fs::write(&path, &b).unwrap();
         assert_eq!(hound::WavReader::open(&path).map(|r| r.len()).unwrap_or(0), 0, "修复前读不到样本");
-        let no_file = create(&c, "没有录音", None).unwrap();
-        let done = create(&c, "正常结束", None).unwrap();
+        let no_file = create(&c, "没有录音", None, None).unwrap();
+        let done = create(&c, "正常结束", None, None).unwrap();
         finish(&c, done.id, 1000, "done").unwrap();
+        let proc = create(&c, "校正到一半", None, None).unwrap();
+        finish(&c, proc.id, 2000, "processing").unwrap();
         c.execute("UPDATE meeting SET started_at = '2026-12-21T10:00:00' WHERE id = ?1", [m.id]).unwrap();
 
-        assert_eq!(recover(&c, &dir).unwrap(), 2);
+        assert_eq!(recover(&c, &dir).unwrap(), 3);
+        assert_eq!((get(&c, proc.id).unwrap().status.as_str(), get(&c, proc.id).unwrap().duration_ms), ("done", 2000), "没校正完的直接 done");
         let r = get(&c, m.id).unwrap();
         assert_eq!((r.status.as_str(), r.duration_ms, r.ended_at.as_deref()), ("done", 1500, Some("2026-12-21T10:00:01")));
         let rd = hound::WavReader::open(&path).unwrap();
@@ -610,6 +756,122 @@ mod store_tests {
         std::fs::write(dir.join("x.wav"), b"not a wav file at all").unwrap();
         assert!(repair_wav(&dir.join("x.wav")).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn speaker_count_is_stored_and_validated() {
+        let c = conn();
+        assert_eq!(create(&c, "x", None, Some(4)).unwrap().speaker_count, Some(4));
+        assert_eq!(create(&c, "x", None, None).unwrap().speaker_count, None);
+        assert!(create(&c, "x", None, Some(0)).is_err());
+    }
+
+    fn seg_rows(c: &Connection, id: i64) -> Vec<(String, Option<i64>)> {
+        detail(c, id).unwrap().segments.into_iter().map(|s| (s.text, s.speaker_idx)).collect()
+    }
+
+    fn speaker_rows(c: &Connection, id: i64) -> Vec<(i64, String, Option<i64>)> {
+        detail(c, id).unwrap().speakers.into_iter().map(|s| (s.idx, s.label, s.person_id)).collect()
+    }
+
+    #[test]
+    fn apply_correction_rewrites_speakers_and_segments() {
+        let c = conn();
+        let pid = crate::db::ensure_dict_item(&c, "person", "张三").unwrap();
+        let m = create(&c, "周会", None, None).unwrap();
+        let other = create(&c, "别的会", None, None).unwrap();
+        // 实时：两个人被误合并成说话人1（已关联张三并改名），另有说话人2
+        add_speaker(&c, m.id, 0, "张三").unwrap();
+        add_speaker(&c, m.id, 1, &speaker_label(1)).unwrap();
+        add_speaker(&c, other.id, 0, "别人").unwrap();
+        c.execute("UPDATE meeting_speaker SET person_id = ?2 WHERE meeting_id = ?1 AND idx = 0", params![m.id, pid]).unwrap();
+        let u = |s, e, t: &str, sp| transcribe::Utterance { start_ms: s, end_ms: e, text: t.into(), speaker_idx: sp, new_speaker: false };
+        for (s, e, t, sp) in [(0, 4000, "甲1", Some(1)), (4000, 9000, "乙1", Some(0)), (9000, 12000, "丙1", Some(0)), (12000, 13000, "嗯", None)] {
+            add_segment(&c, m.id, &u(s, e, t, sp)).unwrap();
+        }
+        add_segment(&c, other.id, &u(0, 1000, "别的", Some(0))).unwrap();
+        let before = (seg_rows(&c, m.id), speaker_rows(&c, m.id));
+
+        // 失败（没有分离结果）：什么都不改
+        assert!(apply_correction(&c, m.id, &[]).is_err());
+        assert_eq!((seg_rows(&c, m.id), speaker_rows(&c, m.id)), before);
+
+        let t = |s, e, speaker| diarize::Turn { start_ms: s, end_ms: e, speaker };
+        assert_eq!(apply_correction(&c, m.id, &[t(0, 4000, 5), t(4000, 9000, 2), t(9000, 13000, 9)]).unwrap(), 3);
+        assert_eq!(seg_rows(&c, m.id), [("甲1".into(), Some(0)), ("乙1".into(), Some(1)), ("丙1".into(), Some(2)), ("嗯".into(), Some(2))]);
+        // 张三的票：簇 1 有 5s（全部）、簇 2 有 3s（3s/4s 过半）→ 簇 1 继承
+        assert_eq!(speaker_rows(&c, m.id), [(0, "说话人1".into(), None), (1, "张三".into(), Some(pid)), (2, "说话人3".into(), None)]);
+        assert_eq!((seg_rows(&c, other.id), speaker_rows(&c, other.id)), (vec![("别的".into(), Some(0))], vec![(0, "别人".into(), None)]), "别的会议不动");
+        // 没有片段：不动
+        let empty = create(&c, "空会", None, None).unwrap();
+        assert_eq!(apply_correction(&c, empty.id, &[t(0, 1000, 0)]).unwrap(), 0);
+    }
+
+    /// 端到端：实时转写四人样例 → 手动关联人员 → 离线分离校正。
+    /// 需 WM_SHERPA_MODELS_ROOT 与 WM_SPEAKER_WAV（同 transcribe.rs 的测试）；WM_DIAR_THRESHOLDS=0.5,0.7 可比较多个阈值
+    #[test]
+    fn e2e_rediarize_four_speakers() {
+        let (Ok(root), Ok(wav)) = (std::env::var("WM_SHERPA_MODELS_ROOT"), std::env::var("WM_SPEAKER_WAV")) else { return };
+        let paths = models::model_paths(Path::new(&root)).unwrap();
+        let samples = read_wav(Path::new(&wav)).unwrap();
+        let secs = samples.len() as f64 / recorder::RATE as f64;
+        let c = conn();
+        let m = create(&c, "四人样例", None, None).unwrap();
+        let mut t = transcribe::Transcriber::new(&paths, transcribe::NUM_THREADS, transcribe::SPEAKER_THRESHOLD).unwrap();
+        let mut on = |u: transcribe::Utterance| {
+            if let (true, Some(idx)) = (u.new_speaker, u.speaker_idx) {
+                add_speaker(&c, m.id, idx, &speaker_label(idx)).unwrap();
+            }
+            add_segment(&c, m.id, &u).unwrap();
+        };
+        for chunk in samples.chunks((recorder::RATE / 10) as usize) {
+            t.accept(chunk, &mut on);
+        }
+        t.flush(&mut on);
+        // 用户把实时的说话人1 关联到张三并改名
+        let pid = crate::db::ensure_dict_item(&c, "person", "张三").unwrap();
+        c.execute("UPDATE meeting_speaker SET person_id = ?2, label = '张三' WHERE meeting_id = ?1 AND idx = 0", params![m.id, pid]).unwrap();
+        // 模拟实时误判：最后一个说话人并进第一个（张三），看离线校正能否分开且张三只被一个人继承
+        let last: i64 = c.query_row("SELECT max(idx) FROM meeting_speaker WHERE meeting_id = ?1", [m.id], |r| r.get(0)).unwrap();
+        assert!(last > 0);
+        c.execute("UPDATE meeting_segment SET speaker_idx = 0 WHERE meeting_id = ?1 AND speaker_idx = ?2", params![m.id, last]).unwrap();
+        c.execute("DELETE FROM meeting_speaker WHERE meeting_id = ?1 AND idx = ?2", params![m.id, last]).unwrap();
+        let label_of = |d: &MeetingDetail, idx: Option<i64>| idx.and_then(|i| d.speakers.iter().find(|s| s.idx == i)).map_or("-".to_string(), |s| s.label.clone());
+
+        let thresholds: Vec<f32> = std::env::var("WM_DIAR_THRESHOLDS")
+            .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|_| vec![diarize::CLUSTER_THRESHOLD]);
+        for &th in &thresholds {
+            let t0 = Instant::now();
+            let turns = diarize::run(&paths, &samples, None, th, &mut |_| {}).unwrap();
+            let cost = t0.elapsed().as_secs_f64();
+            let n = turns.iter().map(|t| t.speaker).collect::<std::collections::HashSet<_>>().len();
+            println!("阈值 {th}：分离出 {n} 人，{} 段；音频 {secs:.1}s 耗时 {cost:.2}s RTF {:.3}", turns.len(), cost / secs);
+        }
+
+        for count in [None, Some(4)] {
+            let before = detail(&c, m.id).unwrap();
+            let mut progress = Vec::new();
+            let t0 = Instant::now();
+            let turns = diarize::run(&paths, &samples, count, diarize::CLUSTER_THRESHOLD, &mut |p| progress.push(p)).unwrap();
+            let cost = t0.elapsed().as_secs_f64();
+            let n = apply_correction(&c, m.id, &turns).unwrap();
+            let after = detail(&c, m.id).unwrap();
+            println!("== 人数 {count:?}：校正后 {n} 人；耗时 {cost:.2}s RTF {:.3}；进度回调 {} 次，最后 {:?}", cost / secs, progress.len(), progress.last());
+            for (b, a) in before.segments.iter().zip(&after.segments) {
+                println!("{:>6.2}-{:>6.2}s {:>4} → {:<4} {}", b.start_ms as f64 / 1000.0, b.end_ms as f64 / 1000.0, label_of(&before, b.speaker_idx), label_of(&after, a.speaker_idx), a.text);
+            }
+            println!("说话人：{:?}", after.speakers.iter().map(|s| (s.idx, s.label.as_str(), s.person_id)).collect::<Vec<_>>());
+            assert_eq!(before.segments.len(), after.segments.len(), "文字不丢");
+            assert!(after.segments.iter().all(|s| s.speaker_idx.is_some_and(|i| (0..n as i64).contains(&i))));
+            match count {
+                Some(k) => assert_eq!(n as i64, k),
+                None => assert!((2..=6).contains(&n), "分出 {n} 人"),
+            }
+            let heirs: Vec<_> = after.speakers.iter().filter(|s| s.person_id == Some(pid)).collect();
+            assert_eq!(heirs.len(), 1, "张三被且只被一个说话人继承");
+            assert_eq!(heirs[0].label, "张三");
+        }
     }
 
     #[test]

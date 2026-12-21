@@ -932,21 +932,21 @@ workMemo/
 
 ## 19. 会议记录（进行中）
 
-> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。第 4 步：实时转写与说话人粗标（`transcribe.rs`，见 19.4）。离线校正与会议页面在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
+> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。第 4 步：实时转写与说话人粗标（`transcribe.rs`，见 19.4）。第 5 步：会后离线说话人分离校正（`diarize.rs`，见 19.5）。会议页面在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
 
 ### 19.1 数据表（迁移 4 → 5）
 
-- `meeting`：`title`、`project_id`（引用 project，删项目时置空）、`started_at` / `ended_at`、`duration_ms`、`audio_file`（`<id>.wav`）、`status`（recording / processing / done / failed）、`summary`、`todos_json`、`created_at`。时间格式同其他表（本地时间 `YYYY-MM-DDTHH:MM:SS`）。
+- `meeting`：`title`、`project_id`（引用 project，删项目时置空）、`speaker_count`（参会人数，可空；MIGRATION_5 未发布，直接加在里面）、`started_at` / `ended_at`、`duration_ms`、`audio_file`（`<id>.wav`）、`status`（recording / processing / done / failed）、`summary`、`todos_json`、`created_at`。时间格式同其他表（本地时间 `YYYY-MM-DDTHH:MM:SS`）。
 - `meeting_speaker`：`meeting_id`、`idx`、`label`、`person_id`（引用 person，删人员时置空），UNIQUE(meeting_id, idx)。
 - `meeting_segment`：`meeting_id`、`start_ms`、`end_ms`、`text`、`speaker_idx`，索引 (meeting_id, start_ms)。
 - 说话人和片段都对 meeting 设置 ON DELETE CASCADE（库已开启 `foreign_keys`）。删除会议时一并删除 `meetings/<id>.wav`。
 
 ### 19.2 录音流程
 
-- `meeting_start(title, project_id?)`：插入 status = recording 的会议，然后用 cpal 打开默认输入设备（WASAPI）。打不开时删除该记录，并返回中文错误（找不到设备、系统禁止访问、被独占等）。同一时间只允许一个录音。
+- `meeting_start(title, project_id?, speaker_count?)`：插入 status = recording 的会议，然后用 cpal 打开默认输入设备（WASAPI）。打不开时删除该记录，并返回中文错误（找不到设备、系统禁止访问、被独占等）。同一时间只允许一个录音。
 - cpal 回调只把样本转成 f32 发进通道。录音线程依次做这些事：混成单声道，线性插值重采样到 16kHz，用 hound 追加写入 `<app_data_dir>/meetings/<id>.wav`（16k、mono、16-bit PCM），约每 100ms 推送一次 `meeting://level {meetingId, rms}`，最后把 16k 样本交给可选的下游钩子（第 4 步在这里接 VAD 和 ASR）。
 - 麦克风静音检测：如果开头 3 秒的样本全是 0（多半是 Windows 隐私设置禁止桌面应用使用麦克风），推送一次 `meeting://silent {meetingId}`，由前端提示用户打开 `ms-settings:privacy-microphone`。
-- `meeting_stop(id)`：finalize wav，等转写线程把 VAD 里剩余的音频识别完，再写入 `ended_at`、`duration_ms`，status 设为 done（第 5 步离线校正时改为 processing）。录音线程出错时 status 设为 failed。`meeting_start` / `meeting_stop` 是 async 命令，阻塞部分放在 `spawn_blocking`。
+- `meeting_stop(id)`：finalize wav，等转写线程把 VAD 里剩余的音频识别完，再写入 `ended_at`、`duration_ms`，status 设为 processing 并在后台做离线校正（19.5）。录音线程出错时 status 设为 failed。`meeting_start` / `meeting_stop` 是 async 命令，阻塞部分放在 `spawn_blocking`。
 - 麦克风中途断开：cpal 报流错误（忽略 DeviceChanged / RealtimeDenied / Xrun）时录音循环推送 `Event::Lost` 并退出，meeting.rs 另起线程按正常停止流程保存已录内容（同 `meeting_stop`），然后推送 `meeting://state {meetingId, status:'stopped', reason}`。
 - 崩溃恢复：hound 只在 finalize 时写入长度字段。应用启动时，把仍为 recording 的会议按文件实际大小改写 RIFF 和 data 块长度（`repair_wav`），再按实际时长设为 done，`ended_at` 取 `started_at` 加上时长；没有可用录音的设为 failed。
 
@@ -965,3 +965,13 @@ workMemo/
 - 推理线程数 `NUM_THREADS = 2`。56.9s 样例的 RTF：1 线程约 0.07–0.10，2 线程约 0.05–0.07，4 线程约 0.04–0.05。2 线程处理 1 小时会议约 3–4 分钟（实时处理绰绰有余），再加线程收益很小，还会和录音、界面抢 CPU。
 - 每句写入 `meeting_segment`（`start_ms` / `end_ms` 相对录音开始），然后推送 `meeting://segment {meetingId, id, startMs, endMs, text, speakerIdx, speakerLabel}`。新建说话人时先推送 `meeting://speaker {meetingId, idx, label}`。前端封装：`onMeetingSegment`、`onMeetingSpeaker`、`onMeetingState`。
 - 测试：`WM_SHERPA_MODELS_ROOT`（models.rs 目录结构的模型根目录）和 `WM_SPEAKER_WAV`（多人样例）没有设置时跳过；`WM_SPEAKER_THRESHOLDS=0.5,0.6` 可以一次比较多个阈值。
+
+### 19.5 会后离线说话人分离与校正（第 5 步）
+
+- `meeting_stop` 在录音和转写冲刷完后把 status 设为 processing，推送 `meeting://state {meetingId, status:'processing', progress:0}`，再起后台线程：读整段 wav，跑 `OfflineSpeakerDiarization`（pyannote segmentation 3.0 `model.onnx` + CAM++，num_threads 2，min_duration_on 0.3s / off 0.5s、window_shift_ratio 0.1，均为官方默认）。进度来自 `process_with_callback`（每算完一块声纹回调一次，分段和聚类阶段没有进度），最快 500ms 推送一次。成功后 status = done，推送 `meeting://corrected {meetingId}`；失败 status = failed，实时标签、录音、文字都不动。最后推送 `meeting://state` done / failed（失败原因在 reason）。没有片段的会议不跑分离，直接 done。
+- 聚类：有 `speaker_count` 用 num_clusters，否则用阈值 `CLUSTER_THRESHOLD = 0.5`（官方默认）。四人样例上阈值 0.3 分出 6 人，0.4–0.6 稳定 4 人，0.7–0.9 为 3 人，0.5 正好居中。
+- 校正（`diarize::plan` 纯算法 + `meeting::apply_correction` 单事务写库）：每句取时间重叠最长的簇（同簇多段累加），不重叠取最近的簇；簇按句子里首次出现的顺序重编号 0..n，没有句子的簇丢弃。人员继承：每个新簇按重叠时长给句子原来的说话人投票，得票最多的旧说话人已关联 person_id 且票数过半时，继承 person_id，用户改过名（label 不等于默认的「说话人N」）的连名字一起继承；同一个旧说话人只被票数最高的新簇继承。然后删掉重建该会议的 meeting_speaker，改写 meeting_segment.speaker_idx。没有分离结果时返回错误，不改动。
+- `meeting_rediarize(id, speaker_count?)`：手动重新校正，speaker_count 覆盖已存的人数（不传为自动判断）。只在 done / failed 时可用（用条件 UPDATE 抢占为 processing，避免重复运行），录音中或校正中报错。校正中不允许删除会议。
+- 崩溃恢复：启动时把 status = processing 的会议直接设为 done，保留实时标签。校正是单个事务，中途退出数据仍一致；不自动重跑，是为了避免启动就占满 CPU，以及校正本身导致的崩溃反复出现。需要时用 `meeting_rediarize` 手动重来。
+- 性能（release、2 线程）：56.9s 样例离线分离耗时约 5–7s，RTF 约 0.09–0.13，1 小时会议约 6–8 分钟。整段音频一次读入内存（每小时约 230 MB f32）。
+- 测试：`diarize.rs` 单测覆盖重叠最长、无重叠取最近、重编号、同簇累加、继承投票、不过半不继承、同一旧说话人只继承一次、无结果报错；`meeting.rs` 覆盖事务写库与失败不改动；端到端 `e2e_rediarize_four_speakers`（同 19.4 的环境变量，`WM_DIAR_THRESHOLDS` 可比较阈值）：实时转写样例 → 关联人员并改名 → 模拟把最后一人误并入张三 → 校正后分回 4 人、张三只被一人继承。前端封装：`meetingRediarize`、`onMeetingCorrected`，`MeetingStateEvent` 增加 processing / done / failed 与 progress。
