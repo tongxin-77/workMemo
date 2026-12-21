@@ -17,7 +17,7 @@ import { claude, loadClaude } from "../utils/claudeState";
 import SyncPreviewDialog from "../components/SyncPreviewDialog.vue";
 import UpdateDialog from "../components/UpdateDialog.vue";
 import MeetingView from "../components/MeetingView.vue";
-import { rec } from "../utils/meetingState";
+import { meetingLive, rec } from "../utils/meetingState";
 import { initUpdater } from "../updater";
 import { afterDone, askHours } from "../utils/hours";
 import { lastSyncText, previewMessage, syncMessage } from "../utils/sync";
@@ -516,6 +516,8 @@ onMounted(() => {
 });
 // §15：关联 / 新开 Claude 会话后刷新列表
 watch(() => claude.changed, () => load());
+// §19：会议待办转为任务后刷新列表与计数
+watch(() => meetingLive.memos, () => load());
 // §16：条目转为禅道任务后刷新列表与项目清单
 watch(
   () => pushAsk.changed,

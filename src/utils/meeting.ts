@@ -1,4 +1,4 @@
-import type { MeetingSegment, MeetingSpeaker, MeetingStatus } from "../api";
+import type { DictItem, MeetingSegment, MeetingSpeaker, MeetingStatus, MeetingTodo, MeetingTodoOverrides } from "../api";
 
 /** 说话人颜色的色相（区分度高、深浅主题都可读），按 idx 循环取用 */
 export const SPEAKER_HUES = [228, 12, 150, 280, 36, 190, 330, 95];
@@ -63,4 +63,21 @@ export function fmtStarted(s: string): string {
 export function levelPct(rms: number): number {
   if (!(rms > 0)) return 0;
   return Math.max(0, Math.min(100, Math.round(((20 * Math.log10(rms) + 60) / 60) * 100)));
+}
+
+/** meeting.todos_json → 待办列表；没有或损坏时为空 */
+export function parseTodos(json: string | null): MeetingTodo[] {
+  if (!json) return [];
+  try {
+    const v = JSON.parse(json);
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 待办的可编辑副本：负责人、项目按名称在清单里找 id（找不到为 null） */
+export function todoDraft(t: MeetingTodo, people: Pick<DictItem, "id" | "name">[], projects: Pick<DictItem, "id" | "name">[]): MeetingTodoOverrides {
+  const idOf = (list: Pick<DictItem, "id" | "name">[], name: string | null) => (name ? (list.find((d) => d.name === name)?.id ?? null) : null);
+  return { title: t.title, person_id: idOf(people, t.owner), project_id: idOf(projects, t.project), due_date: t.due_date };
 }

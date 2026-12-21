@@ -1,7 +1,7 @@
 // 会议页的纯函数（第 19 节）。运行：npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SPEAKER_HUES, currentIndex, defaultTitle, fmtMs, fmtStarted, levelPct, speakerHue, speakerName, statusText } from "../src/utils/meeting.ts";
+import { SPEAKER_HUES, currentIndex, defaultTitle, fmtMs, fmtStarted, levelPct, parseTodos, speakerHue, speakerName, statusText, todoDraft } from "../src/utils/meeting.ts";
 
 test("说话人颜色：相邻说话人颜色不同，按 idx 循环，无说话人为 null", () => {
   const n = SPEAKER_HUES.length;
@@ -71,4 +71,26 @@ test("音量条：-60 dB 以下为 0，0 dB 为 100", () => {
   assert.equal(levelPct(1), 100);
   assert.equal(levelPct(0.01), 33);
   assert.equal(levelPct(2), 100);
+});
+
+const todo = { index: 2, title: "报表加一列", content: "", owner: "张三", project: "项目A", due_date: "2026-12-25", quote: "加一列", start_ms: 65000, memo_id: null };
+
+test("待办 JSON：没有或损坏时为空列表", () => {
+  assert.deepEqual(parseTodos(null), []);
+  assert.deepEqual(parseTodos(""), []);
+  assert.deepEqual(parseTodos("{bad"), []);
+  assert.deepEqual(parseTodos('{"a":1}'), []);
+  assert.deepEqual(parseTodos(JSON.stringify([todo])), [todo]);
+});
+
+test("待办编辑副本：负责人、项目按名称找 id，找不到为 null", () => {
+  const people = [{ id: 7, name: "张三" }];
+  const projects = [{ id: 3, name: "项目A" }];
+  assert.deepEqual(todoDraft(todo, people, projects), { title: "报表加一列", person_id: 7, project_id: 3, due_date: "2026-12-25" });
+  assert.deepEqual(todoDraft({ ...todo, owner: "王五", project: null, due_date: null }, people, projects), {
+    title: "报表加一列",
+    person_id: null,
+    project_id: null,
+    due_date: null,
+  });
 });

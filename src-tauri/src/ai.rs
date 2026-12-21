@@ -15,7 +15,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------- 提示词与输出 JSON 形状
 
-mod prompts {
+pub(crate) mod prompts {
     /// A1 一句话补全 + 追问（3.5）。输出：{title, type, priority, project, person, source_channel, due_date, tags, questions}
     pub fn enrich(today: &str, dict: &str) -> String {
         format!(
@@ -61,6 +61,33 @@ mod prompts {
 只输出 JSON，不要任何解释。"#
         )
     }
+
+    /// 第 19 节会议纪要与待办。输出：{summary, todos: [{title, content, owner, project, due_date, quote, time}]}
+    pub fn meeting_minutes(date: &str, dict: &str) -> String {
+        format!(
+            r#"你是会议纪要助手。会议日期是 {date}，一周从周一开始。用户给你会议的逐句转写（每行格式“[时间] [说话人] 文字”，时间为 m:ss 或 h:mm:ss，转写可能有错别字），请整理纪要并提取待办，只输出一个 JSON 对象，格式：
+{{"summary": "Markdown 纪要", "todos": [{{"title": "待办短标题", "content": "补充说明或空字符串", "owner": "清单中的人名或空字符串", "project": "清单中的项目名或空字符串", "due_date": "YYYY-MM-DD 或 null", "quote": "提出这项待办的原话", "time": "原话所在行的时间"}}]}}
+可选清单（只能从中选择，别名对应括号前的本名）：
+{dict}
+规则：
+- summary：中文 Markdown，依次为“## 议题”“## 结论”“## 分歧与待定”三节，条目用“- ”列表，简洁；只根据转写写，不虚构；某节没有内容写“- 暂无”。
+- todos：会上明确要做的事，每项一条；没有待办时为 []。
+- title：精简后的短标题（不超过 30 字），去掉人名、时间、语气词。
+- owner：负责或提出这件事的人，必须是人员清单中的本名（原话用别名时填本名）；说话人名或原话里的称呼不在清单中、或无法确定时留空字符串。
+- project：必须与项目清单中的名称完全一致，无法确定时留空字符串。
+- due_date：把“下周五”“月底”“明天”等相对时间按会议日期换算为 YYYY-MM-DD；没有提到截止时间则为 null。
+- quote：从转写中原样摘取的一句原话（不超过 60 字）；time：照抄该原话所在行开头的时间。
+只输出 JSON，不要任何解释。"#
+        )
+    }
+
+    /// 第 19 节长会议分段总结后合并纪要。输出：{summary}
+    pub const MEETING_MERGE: &str = r#"你是会议纪要助手。用户给你同一场会议按时间顺序分段整理的几份 Markdown 纪要，请合并为一份，只输出一个 JSON 对象，格式：
+{"summary": "Markdown 纪要"}
+规则：
+- 依次为“## 议题”“## 结论”“## 分歧与待定”三节，条目用“- ”列表，合并重复的条目，简洁；某节没有内容写“- 暂无”。
+- 只根据给出的纪要写，不虚构。
+只输出 JSON，不要任何解释。"#;
 
     /// A4 自然语言查询。输出：{type, status, tag, source, project, person, created_from, created_to, due_from, due_to, keyword}
     pub fn parse_query(today: &str, dict: &str) -> String {

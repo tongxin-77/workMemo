@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::http::{Response, StatusCode};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::ai::{self, prompts, Dict};
 use crate::commands::Db;
-use crate::db::NOW;
+use crate::db::{self, AiConfig, Memo, MemoInput, NOW};
 use crate::recorder::{self, Recorder};
 use crate::{diarize, models, transcribe};
 
@@ -246,6 +247,256 @@ pub fn apply_correction(conn: &Connection, id: i64, turns: &[diarize::Turn]) -> 
     }
     tx.commit().map_err(e)?;
     Ok(plan.speakers.len())
+}
+
+// ---------------------------------------------------------------- AI 纪要与待办（第 7 步）
+
+/// 转写超过这么多字符就按时间分段，先分别总结再合并（中文约 1 字 1 token，给提示词和输出留足余量）
+pub const MINUTES_CHUNK_CHARS: usize = 12_000;
+/// 纪要请求的超时：输入长、输出也长，比其他 AI 功能的 30 秒宽
+const MINUTES_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 一项会议待办（存在 meeting.todos_json）；index 为生成时的下标，转为任务后写入 memo_id
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Todo {
+    pub index: usize,
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    pub owner: Option<String>,
+    pub project: Option<String>,
+    pub due_date: Option<String>,
+    pub quote: Option<String>,
+    pub start_ms: Option<i64>,
+    pub memo_id: Option<i64>,
+}
+
+/// AI 输出（模型原样，校验见 clean_todos）
+#[derive(Debug, Default, Deserialize)]
+pub struct MinutesOut {
+    pub summary: Option<String>,
+    pub todos: Option<Vec<TodoOut>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TodoOut {
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub owner: Option<String>,
+    pub project: Option<String>,
+    pub due_date: Option<String>,
+    pub quote: Option<String>,
+    /// 原话所在行的时间（m:ss / h:mm:ss），换算为 start_ms
+    pub time: Option<String>,
+}
+
+/// 转为任务前在前端改过的字段（整组传入，覆盖待办里的值）
+#[derive(Debug, Default, Deserialize)]
+pub struct TodoOverrides {
+    pub title: String,
+    pub person_id: Option<i64>,
+    pub project_id: Option<i64>,
+    pub due_date: Option<String>,
+}
+
+/// 毫秒 →「m:ss」或「h:mm:ss」（与前端 fmtMs 一致）
+pub fn fmt_ms(ms: i64) -> String {
+    let t = ms.max(0) / 1000;
+    let (h, m, s) = (t / 3600, t % 3600 / 60, t % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// 「m:ss」/「h:mm:ss」→ 毫秒；格式不对返回 None
+pub fn parse_time(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let n: Vec<i64> = parts.iter().map(|p| p.parse().unwrap_or(0)).collect();
+    if n[n.len() - 1] >= 60 || (n.len() == 3 && n[1] >= 60) {
+        return None;
+    }
+    Some(n.iter().fold(0, |acc, v| acc * 60 + v) * 1000)
+}
+
+/// 说话人显示名：关联了人员用人员名，否则用 label；没有说话人为「未识别」
+pub fn display_name(speakers: &[Speaker], people: &[db::DictItem], idx: Option<i64>) -> String {
+    let Some(sp) = idx.and_then(|i| speakers.iter().find(|s| s.idx == i)) else { return "未识别".into() };
+    sp.person_id.and_then(|pid| people.iter().find(|p| p.id == pid)).map_or_else(|| sp.label.clone(), |p| p.name.clone())
+}
+
+/// 发给 AI 的逐句文字：「[m:ss] [说话人] 文字」，按时间顺序
+pub fn transcript_lines(d: &MeetingDetail, people: &[db::DictItem]) -> Vec<String> {
+    d.segments.iter().map(|s| format!("[{}] [{}] {}", fmt_ms(s.start_ms), display_name(&d.speakers, people, s.speaker_idx), s.text.trim())).collect()
+}
+
+/// 按字符数把逐句文字切成若干段（不拆句，单句超长时独占一段）
+pub fn chunk_lines(lines: &[String], max_chars: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0;
+    for l in lines {
+        let n = l.chars().count() + 1;
+        if cur_len > 0 && cur_len + n > max_chars {
+            out.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        if cur_len > 0 {
+            cur.push('\n');
+        }
+        cur.push_str(l);
+        cur_len += n;
+    }
+    if cur_len > 0 {
+        out.push(cur);
+    }
+    out
+}
+
+/// 原话时间 → 最接近的句子开始时间（时间只精确到秒）；没有句子时按原值
+fn snap_ms(ms: i64, starts: &[i64]) -> i64 {
+    starts.iter().copied().min_by_key(|s| (s / 1000 * 1000 - ms).abs()).unwrap_or(ms)
+}
+
+/// 校验 AI 给的待办：没有标题的丢弃；owner / project 不在清单里置空（别名换成本名）；日期不合法置空；按顺序编 index
+pub fn clean_todos(raw: Vec<TodoOut>, dict: &Dict, starts: &[i64]) -> Vec<Todo> {
+    raw.into_iter()
+        .filter_map(|t| {
+            let title: String = ai::text(&t.title)?.chars().take(200).collect();
+            Some(Todo {
+                index: 0,
+                title,
+                content: ai::text(&t.content).unwrap_or_default(),
+                owner: ai::text(&t.owner).and_then(|n| dict.person(&n)).map(|p| p.name.clone()),
+                project: ai::text(&t.project).and_then(|n| dict.project(&n)).map(|p| p.name.clone()),
+                due_date: ai::text(&t.due_date).filter(|d| ai::is_date(d)),
+                quote: ai::text(&t.quote),
+                start_ms: t.time.as_deref().and_then(parse_time).map(|ms| snap_ms(ms, starts)),
+                memo_id: None,
+            })
+        })
+        .enumerate()
+        .map(|(i, t)| Todo { index: i, ..t })
+        .collect()
+}
+
+/// 会议日期（含星期），用于换算「下周五」等相对日期
+fn meeting_date(conn: &Connection, started_at: &str) -> Result<String, String> {
+    let date: String = started_at.chars().take(10).collect();
+    let w: Option<i64> = conn.query_row("SELECT CAST(strftime('%w', ?1) AS INTEGER)", [&date], |r| r.get(0)).map_err(|e| e.to_string())?;
+    Ok(match w {
+        Some(w) => format!("{date}（星期{}）", ["日", "一", "二", "三", "四", "五", "六"][w as usize % 7]),
+        None => date,
+    })
+}
+
+/// 生成纪要与待办并写库（覆盖原有的）；锁不跨 await。只有 done 的会议可以总结
+pub async fn summarize(db: &Db, cfg: &AiConfig, id: i64) -> Result<Meeting, String> {
+    let (date, lines, dict, starts) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let d = detail(&conn, id)?;
+        match d.meeting.status.as_str() {
+            "done" => {}
+            "recording" => return Err("会议正在录音，结束后才能生成纪要".into()),
+            "processing" => return Err("会议正在校正说话人，完成后才能生成纪要".into()),
+            _ => return Err("会议处理失败，不能生成纪要；可先重新校正说话人".into()),
+        }
+        if d.segments.is_empty() {
+            return Err("这场会议没有转写出文字，无法生成纪要".into());
+        }
+        let lines = transcript_lines(&d, &db::list_dict(&conn, "person", true)?);
+        let starts: Vec<i64> = d.segments.iter().map(|s| s.start_ms).collect();
+        (meeting_date(&conn, &d.meeting.started_at)?, lines, Dict::load(&conn)?, starts)
+    };
+    let system = prompts::meeting_minutes(&date, &dict.prompt());
+    let chunks = chunk_lines(&lines, MINUTES_CHUNK_CHARS);
+    let n = chunks.len();
+    let mut summaries = Vec::new();
+    let mut raw_todos = Vec::new();
+    for (i, c) in chunks.iter().enumerate() {
+        let user = if n > 1 { format!("（以下为会议第 {}/{n} 段，按时间顺序）\n{c}", i + 1) } else { c.clone() };
+        let out: MinutesOut = ai::parse(&ai::chat(cfg, &system, &user, true, MINUTES_TIMEOUT).await?)?;
+        summaries.push(ai::text(&out.summary).unwrap_or_default());
+        raw_todos.extend(out.todos.unwrap_or_default());
+    }
+    let summary = if n > 1 {
+        let user = summaries.iter().enumerate().map(|(i, s)| format!("# 第 {} 段\n{s}", i + 1)).collect::<Vec<_>>().join("\n\n");
+        let out: MinutesOut = ai::parse(&ai::chat(cfg, prompts::MEETING_MERGE, &user, true, MINUTES_TIMEOUT).await?)?;
+        ai::text(&out.summary).unwrap_or_default()
+    } else {
+        summaries.pop().unwrap_or_default()
+    };
+    let todos = clean_todos(raw_todos, &dict, &starts);
+    let json = serde_json::to_string(&todos).map_err(|e| e.to_string())?;
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    conn.execute("UPDATE meeting SET summary = ?2, todos_json = ?3 WHERE id = ?1", params![id, summary, json]).map_err(|e| e.to_string())?;
+    get(&conn, id)
+}
+
+fn load_todos(m: &Meeting) -> Result<Vec<Todo>, String> {
+    let json = m.todos_json.as_deref().ok_or("这场会议还没有生成待办")?;
+    serde_json::from_str(json).map_err(|e| format!("待办数据损坏：{e}"))
+}
+
+/// 任务内容：待办说明 + 来源（会议标题与时间）+ 原话
+pub fn todo_content(t: &Todo, meeting_title: &str) -> String {
+    let mut parts = Vec::new();
+    if !t.content.is_empty() {
+        parts.push(t.content.clone());
+    }
+    parts.push(match t.start_ms {
+        Some(ms) => format!("来自会议《{meeting_title}》 {}", fmt_ms(ms)),
+        None => format!("来自会议《{meeting_title}》"),
+    });
+    if let Some(q) = &t.quote {
+        parts.push(format!("> {q}"));
+    }
+    parts.join("\n\n")
+}
+
+/// 把一项待办转为任务（task / todo），回写 memo_id；已转过且任务还在时直接返回那条任务
+pub fn todo_to_memo(conn: &Connection, meeting_id: i64, index: usize, ov: Option<&TodoOverrides>) -> Result<Memo, String> {
+    let m = get(conn, meeting_id)?;
+    let mut todos = load_todos(&m)?;
+    let t = todos.iter_mut().find(|t| t.index == index).ok_or("待办不存在")?;
+    if let Some(memo) = t.memo_id.and_then(|mid| db::get_memo(conn, mid).ok()) {
+        return Ok(memo);
+    }
+    let (title, person_id, project_id, due_date) = match ov {
+        Some(o) => {
+            let due = o.due_date.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(String::from);
+            if due.as_deref().is_some_and(|d| !ai::is_date(d)) {
+                return Err("截止日期格式不正确".into());
+            }
+            (o.title.clone(), o.person_id, o.project_id, due)
+        }
+        None => {
+            let dict = Dict::load(conn)?;
+            let pid = t.owner.as_deref().and_then(|n| dict.person(n)).map(|p| p.id);
+            let prj = t.project.as_deref().and_then(|n| dict.project(n)).map(|p| p.id);
+            (t.title.clone(), pid, prj, t.due_date.clone())
+        }
+    };
+    let input = MemoInput {
+        title,
+        content: todo_content(t, &m.title),
+        r#type: "task".into(),
+        status: "todo".into(),
+        priority: "medium".into(),
+        project_id,
+        person_id,
+        source_channel: "会议".into(),
+        due_date,
+        tags: String::new(),
+        local_note: None,
+    };
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let memo = db::create_memo(&tx, &input)?;
+    t.memo_id = Some(memo.id);
+    let json = serde_json::to_string(&todos).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE meeting SET todos_json = ?2 WHERE id = ?1", params![meeting_id, json]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(memo)
 }
 
 // ---------------------------------------------------------------- 崩溃恢复
@@ -618,6 +869,19 @@ pub fn meeting_rediarize(app: AppHandle, id: i64, speaker_count: Option<i64>) ->
     rediarize(&app, id, speaker_count)
 }
 
+/// AI 生成纪要与待办（覆盖原有的），返回更新后的会议；转写文字发给设置里的 AI 接口，音频不出本机
+#[tauri::command]
+pub async fn meeting_summarize(db: State<'_, Db>, id: i64) -> Result<Meeting, String> {
+    let (cfg, _) = ai::prepare(&db)?;
+    summarize(&db, &cfg, id).await
+}
+
+/// 把纪要里的一项待办转为任务；overrides 为前端改过的标题、提出人、项目、截止日期
+#[tauri::command]
+pub fn meeting_todo_to_memo(db: State<'_, Db>, meeting_id: i64, index: usize, overrides: Option<TodoOverrides>) -> Result<Memo, String> {
+    todo_to_memo(&*lock(&db)?, meeting_id, index, overrides.as_ref())
+}
+
 #[tauri::command]
 pub fn meeting_delete(app: AppHandle, db: State<'_, Db>, rec: State<'_, Recorder>, id: i64) -> Result<(), String> {
     if rec.current() == Some(id) {
@@ -916,6 +1180,246 @@ mod store_tests {
             assert_eq!(heirs.len(), 1, "张三被且只被一个说话人继承");
             assert_eq!(heirs[0].label, "张三");
         }
+    }
+
+    // ---- 第 7 步：AI 纪要与待办
+
+    fn dict_item(id: i64, name: &str, aliases: &str) -> db::DictItem {
+        db::DictItem { id, name: name.into(), aliases: aliases.into(), active: true, memo_count: 0 }
+    }
+
+    #[test]
+    fn transcript_lines_use_person_name_and_time() {
+        assert_eq!((fmt_ms(0), fmt_ms(65_999), fmt_ms(3_725_000), fmt_ms(-5)), ("0:00".into(), "1:05".into(), "1:02:05".into(), "0:00".into()));
+        assert_eq!((parse_time("1:05"), parse_time("1:02:05"), parse_time(" 0:00 ")), (Some(65_000), Some(3_725_000), Some(0)));
+        for bad in ["", "65", "1:5x", "1:60", "1:60:00", "1::05", "a:bc", "1:2:3:4"] {
+            assert_eq!(parse_time(bad), None, "{bad}");
+        }
+        let people = vec![dict_item(7, "张三", ""), dict_item(8, "停用的人", "")];
+        let d = MeetingDetail {
+            meeting: Meeting {
+                id: 1, title: "周会".into(), project_id: None, started_at: String::new(), ended_at: None, duration_ms: 0,
+                audio_file: String::new(), status: "done".into(), summary: None, todos_json: None, speaker_count: None, created_at: String::new(),
+            },
+            speakers: vec![
+                Speaker { id: 1, idx: 0, label: "产品经理".into(), person_id: Some(7) },
+                Speaker { id: 2, idx: 1, label: "说话人2".into(), person_id: None },
+                Speaker { id: 3, idx: 2, label: "老李".into(), person_id: Some(99) },
+            ],
+            segments: vec![
+                Segment { id: 1, start_ms: 1_200, end_ms: 3_000, text: " 先过一下进度。 ".into(), speaker_idx: Some(0) },
+                Segment { id: 2, start_ms: 65_000, end_ms: 66_000, text: "好的".into(), speaker_idx: Some(1) },
+                Segment { id: 3, start_ms: 3_725_000, end_ms: 3_726_000, text: "嗯".into(), speaker_idx: None },
+                Segment { id: 4, start_ms: 3_800_000, end_ms: 3_801_000, text: "我来".into(), speaker_idx: Some(2) },
+            ],
+        };
+        assert_eq!(
+            transcript_lines(&d, &people),
+            ["[0:01] [张三] 先过一下进度。", "[1:05] [说话人2] 好的", "[1:02:05] [未识别] 嗯", "[1:03:20] [老李] 我来"],
+            "关联人员用人员名，人员找不到时用 label"
+        );
+    }
+
+    #[test]
+    fn chunk_lines_by_chars_without_splitting() {
+        let lines: Vec<String> = ["一二三四", "五六七八", "九十", "长长长长长长长长长长长", "尾"].iter().map(|s| s.to_string()).collect();
+        // 每行计 字数 + 1（换行）
+        assert_eq!(chunk_lines(&lines, 10), ["一二三四\n五六七八", "九十", "长长长长长长长长长长长", "尾"]);
+        assert_eq!(chunk_lines(&lines, 1000), [lines.join("\n")]);
+        assert!(chunk_lines(&[], 10).is_empty());
+        let joined: String = chunk_lines(&lines, 6).join("\n");
+        assert_eq!(joined, lines.join("\n"), "不丢字、不改顺序");
+    }
+
+    #[test]
+    fn clean_todos_validates_names_dates_and_tolerates_missing() {
+        let dict = Dict {
+            projects: vec![dict_item(1, "项目A", "")],
+            people: vec![dict_item(1, "张三", "老张"), dict_item(2, "李四", "")],
+        };
+        let out: MinutesOut = ai::parse(
+            r#"{"summary":"- 议题","todos":[
+                {"title":" 导出报表加一列 ","content":"按月份","owner":"老张","project":"项目A","due_date":"2026-12-25","quote":"报表加一列","time":"1:05"},
+                {"title":"联系客户","owner":"王五","project":"项目X","due_date":"下周五","time":"9:99"},
+                {"title":"  ","owner":"张三"},
+                {"title":"写周报","due_date":"2026-02-30"},
+                {}
+            ]}"#,
+        )
+        .unwrap();
+        let t = clean_todos(out.todos.unwrap(), &dict, &[0, 65_400, 120_000]);
+        assert_eq!(t.len(), 3, "没有标题的丢弃");
+        assert_eq!(t.iter().map(|x| x.index).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            t[0],
+            Todo {
+                index: 0, title: "导出报表加一列".into(), content: "按月份".into(), owner: Some("张三".into()), project: Some("项目A".into()),
+                due_date: Some("2026-12-25".into()), quote: Some("报表加一列".into()), start_ms: Some(65_400), memo_id: None,
+            },
+            "别名换本名；时间对到最近的句子开始"
+        );
+        assert_eq!((t[1].owner.as_deref(), t[1].project.as_deref(), t[1].due_date.as_deref(), t[1].start_ms), (None, None, None, None));
+        assert_eq!((t[2].title.as_str(), t[2].due_date.as_deref(), t[2].content.as_str()), ("写周报", None, ""));
+        // 整体字段缺失也能解析
+        let empty: MinutesOut = ai::parse("{}").unwrap();
+        assert!(empty.summary.is_none() && empty.todos.is_none());
+        assert!(serde_json::to_string(&t).unwrap().contains(r#""memo_id":null"#));
+    }
+
+    /// done 的会议，带两句转写（张三、说话人2）
+    fn done_meeting(c: &Connection) -> Meeting {
+        let pid = crate::db::ensure_dict_item(c, "person", "张三").unwrap();
+        let m = create(c, "周会", None, None).unwrap();
+        c.execute("UPDATE meeting SET started_at = '2026-12-16T10:00:00' WHERE id = ?1", [m.id]).unwrap();
+        add_speaker(c, m.id, 0, "说话人1").unwrap();
+        add_speaker(c, m.id, 1, "说话人2").unwrap();
+        set_speaker(c, m.id, 0, None, Some(pid)).unwrap();
+        let u = |s, e, t: &str, sp| transcribe::Utterance { start_ms: s, end_ms: e, text: t.into(), speaker_idx: sp, new_speaker: false };
+        add_segment(c, m.id, &u(0, 2000, "报表下周五前加一列。", Some(0))).unwrap();
+        add_segment(c, m.id, &u(65_300, 67_000, "好，我来做。", Some(1))).unwrap();
+        finish(c, m.id, 70_000, "done").unwrap()
+    }
+
+    fn ai_cfg(base: &str) -> AiConfig {
+        AiConfig { base_url: base.into(), model: "m".into(), api_key: "k".into() }
+    }
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tauri::async_runtime::block_on(f)
+    }
+
+    #[test]
+    fn summarize_rejects_unless_done() {
+        let c = conn();
+        let m = done_meeting(&c);
+        let db: Db = std::sync::Mutex::new(c);
+        let srv = crate::mock::serve(|_| (500, serde_json::json!({})));
+        for (st, want) in [("recording", "录音"), ("processing", "校正"), ("failed", "失败")] {
+            db.lock().unwrap().execute("UPDATE meeting SET status = ?2 WHERE id = ?1", params![m.id, st]).unwrap();
+            let e = run(summarize(&db, &ai_cfg(&srv.base), m.id)).unwrap_err();
+            assert!(e.contains(want), "{st}: {e}");
+        }
+        assert_eq!(srv.reqs().len(), 0, "没有发请求");
+        let empty = create(&db.lock().unwrap(), "空会", None, None).unwrap();
+        finish(&db.lock().unwrap(), empty.id, 0, "done").unwrap();
+        assert!(run(summarize(&db, &ai_cfg(&srv.base), empty.id)).unwrap_err().contains("没有转写"));
+    }
+
+    #[test]
+    fn summarize_round_trip_with_mock_ai() {
+        let c = conn();
+        crate::db::ensure_dict_item(&c, "project", "项目A").unwrap();
+        let m = done_meeting(&c);
+        let db: Db = std::sync::Mutex::new(c);
+        let reply = serde_json::json!({
+            "summary": "## 议题\n- 报表\n## 结论\n- 加一列\n## 分歧与待定\n- 暂无",
+            "todos": [
+                {"title": "报表加一列", "owner": "张三", "project": "项目A", "due_date": "2026-12-25", "quote": "报表下周五前加一列。", "time": "0:00"},
+                {"title": "跟进", "owner": "说话人2", "project": "不存在", "due_date": "12/25", "quote": "好，我来做。", "time": "1:05"}
+            ]
+        });
+        let srv = crate::mock::serve(move |_| (200, serde_json::json!({"choices": [{"message": {"content": reply.to_string()}}]})));
+        let r = run(summarize(&db, &ai_cfg(&srv.base), m.id)).unwrap();
+        let reqs = srv.reqs();
+        assert_eq!(reqs.len(), 1, "短会议一次请求");
+        let body = &reqs[0].body;
+        assert_eq!(body["response_format"]["type"], "json_object");
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("2026-12-16（星期三）") && system.contains("项目：[项目A]") && system.contains("人员：[张三]"), "{system}");
+        assert_eq!(body["messages"][1]["content"], "[0:00] [张三] 报表下周五前加一列。\n[1:05] [说话人2] 好，我来做。");
+
+        assert!(r.summary.as_deref().unwrap().starts_with("## 议题"));
+        let todos: Vec<Todo> = serde_json::from_str(r.todos_json.as_deref().unwrap()).unwrap();
+        assert_eq!(todos.len(), 2);
+        assert_eq!((todos[0].owner.as_deref(), todos[0].project.as_deref(), todos[0].start_ms), (Some("张三"), Some("项目A"), Some(0)));
+        assert_eq!((todos[1].owner.as_deref(), todos[1].project.as_deref(), todos[1].due_date.as_deref(), todos[1].start_ms), (None, None, None, Some(65_300)));
+        assert!(todos.iter().all(|t| t.memo_id.is_none()));
+        assert_eq!(get(&db.lock().unwrap(), m.id).unwrap().summary, r.summary, "已写库");
+    }
+
+    #[test]
+    fn summarize_long_transcript_in_chunks_then_merges() {
+        let c = conn();
+        let m = create(&c, "长会", None, None).unwrap();
+        let line = "这是一句比较长的会议发言内容，用来凑够分段阈值的字数。".repeat(4);
+        for i in 0..(MINUTES_CHUNK_CHARS * 3 / line.chars().count()) as i64 {
+            add_segment(&c, m.id, &transcribe::Utterance { start_ms: i * 5000, end_ms: i * 5000 + 4000, text: line.clone(), speaker_idx: None, new_speaker: false }).unwrap();
+        }
+        finish(&c, m.id, 1_000_000, "done").unwrap();
+        let db: Db = std::sync::Mutex::new(c);
+        let srv = crate::mock::serve(|req| {
+            let system = req.body["messages"][0]["content"].as_str().unwrap_or_default();
+            let content = if system.contains("合并为一份") {
+                serde_json::json!({"summary": "合并后的纪要"})
+            } else {
+                serde_json::json!({"summary": "分段纪要", "todos": [{"title": "分段待办", "time": "0:05"}]})
+            };
+            (200, serde_json::json!({"choices": [{"message": {"content": content.to_string()}}]}))
+        });
+        let r = run(summarize(&db, &ai_cfg(&srv.base), m.id)).unwrap();
+        let reqs = srv.reqs();
+        let parts = reqs.len() - 1;
+        assert!(parts >= 3, "分了 {parts} 段");
+        for (i, q) in reqs[..parts].iter().enumerate() {
+            let user = q.body["messages"][1]["content"].as_str().unwrap();
+            assert!(user.starts_with(&format!("（以下为会议第 {}/{parts} 段", i + 1)));
+            assert!(user.chars().count() <= MINUTES_CHUNK_CHARS + 40);
+        }
+        let merge_user = reqs[parts].body["messages"][1]["content"].as_str().unwrap();
+        assert!(merge_user.contains("# 第 1 段\n分段纪要"));
+        assert_eq!(r.summary.as_deref(), Some("合并后的纪要"));
+        let todos: Vec<Todo> = serde_json::from_str(r.todos_json.as_deref().unwrap()).unwrap();
+        assert_eq!(todos.len(), parts, "各段待办拼在一起");
+        assert_eq!(todos.iter().map(|t| t.index).collect::<Vec<_>>(), (0..parts).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn todo_to_memo_maps_fields_and_is_idempotent() {
+        let c = conn();
+        let prj = crate::db::ensure_dict_item(&c, "project", "项目A").unwrap();
+        let m = done_meeting(&c);
+        let zs = crate::db::ensure_dict_item(&c, "person", "张三").unwrap();
+        let ls = crate::db::ensure_dict_item(&c, "person", "李四").unwrap();
+        assert!(todo_to_memo(&c, m.id, 0, None).unwrap_err().contains("还没有生成"));
+        let todos = vec![
+            Todo { index: 0, title: "报表加一列".into(), content: "按月份".into(), owner: Some("张三".into()), project: Some("项目A".into()),
+                   due_date: Some("2026-12-25".into()), quote: Some("报表下周五前加一列。".into()), start_ms: Some(65_300), memo_id: None },
+            Todo { index: 1, title: "跟进".into(), content: String::new(), owner: None, project: None, due_date: None, quote: None, start_ms: None, memo_id: None },
+        ];
+        c.execute("UPDATE meeting SET todos_json = ?2 WHERE id = ?1", params![m.id, serde_json::to_string(&todos).unwrap()]).unwrap();
+
+        let a = todo_to_memo(&c, m.id, 0, None).unwrap();
+        assert_eq!((a.title.as_str(), a.r#type.as_str(), a.status.as_str()), ("报表加一列", "task", "todo"));
+        assert_eq!((a.person_id, a.project_id, a.due_date.as_deref(), a.source_channel.as_str()), (Some(zs), Some(prj), Some("2026-12-25"), "会议"));
+        assert_eq!(a.content, "按月份\n\n来自会议《周会》 1:05\n\n> 报表下周五前加一列。");
+        let saved: Vec<Todo> = serde_json::from_str(&get(&c, m.id).unwrap().todos_json.unwrap()).unwrap();
+        assert_eq!((saved[0].memo_id, saved[1].memo_id), (Some(a.id), None), "回写 memo_id");
+        // 重复调用返回同一条，不新建
+        assert_eq!(todo_to_memo(&c, m.id, 0, None).unwrap().id, a.id);
+        let n: i64 = c.query_row("SELECT count(*) FROM memo", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+
+        // overrides 生效
+        let ov = TodoOverrides { title: "跟进客户".into(), person_id: Some(ls), project_id: Some(prj), due_date: Some("2026-12-31".into()) };
+        let b = todo_to_memo(&c, m.id, 1, Some(&ov)).unwrap();
+        assert_eq!((b.title.as_str(), b.person_id, b.project_id, b.due_date.as_deref()), ("跟进客户", Some(ls), Some(prj), Some("2026-12-31")));
+        assert_eq!(b.content, "来自会议《周会》");
+        let bad = TodoOverrides { title: "x".into(), due_date: Some("下周".into()), ..Default::default() };
+        assert!(todo_to_memo(&c, m.id, 1, Some(&bad)).is_ok(), "已转过的直接返回，不再校验");
+        assert!(todo_to_memo(&c, m.id, 5, None).unwrap_err().contains("待办不存在"));
+
+        // 日期不合法、标题为空时报错且不回写
+        c.execute("UPDATE meeting SET todos_json = ?2 WHERE id = ?1", params![m.id, serde_json::to_string(&todos).unwrap()]).unwrap();
+        c.execute("DELETE FROM memo", []).unwrap();
+        assert!(todo_to_memo(&c, m.id, 1, Some(&bad)).unwrap_err().contains("截止日期"));
+        let blank = TodoOverrides { title: " ".into(), ..Default::default() };
+        assert!(todo_to_memo(&c, m.id, 1, Some(&blank)).is_err());
+        let saved: Vec<Todo> = serde_json::from_str(&get(&c, m.id).unwrap().todos_json.unwrap()).unwrap();
+        assert!(saved.iter().all(|t| t.memo_id.is_none()));
+        // 任务被删了：重新创建
+        let first = todo_to_memo(&c, m.id, 0, None).unwrap();
+        crate::db::delete_memo(&c, first.id).unwrap();
+        assert_ne!(todo_to_memo(&c, m.id, 0, None).unwrap().id, first.id);
     }
 
     #[test]

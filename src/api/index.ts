@@ -579,6 +579,30 @@ export const onMeetingState = (cb: (p: MeetingStateEvent) => void) =>
 export const onMeetingCorrected = (cb: (p: { meetingId: number }) => void) =>
   listen<{ meetingId: number }>("meeting://corrected", (e) => cb(e.payload));
 /** <audio> 播放地址（wmrec 协议，支持拖动） */
+/** 会议待办（meeting.todos_json 的一项，第 19.7 节）；owner / project 为清单名称，转为任务后 memo_id 有值 */
+export interface MeetingTodo {
+  index: number;
+  title: string;
+  content: string;
+  owner: string | null;
+  project: string | null;
+  due_date: string | null;
+  quote: string | null;
+  start_ms: number | null;
+  memo_id: number | null;
+}
+/** 转为任务前改过的字段（整组覆盖待办里的值） */
+export interface MeetingTodoOverrides {
+  title: string;
+  person_id: number | null;
+  project_id: number | null;
+  due_date: string | null;
+}
+/** AI 生成纪要与待办（覆盖原有的），返回更新后的会议；只有完成（done）的会议可以生成 */
+export const meetingSummarize = (id: number) => invoke<Meeting>("meeting_summarize", { id });
+/** 把一项待办转为任务；已转过的直接返回那条任务 */
+export const meetingTodoToMemo = (meetingId: number, index: number, overrides?: MeetingTodoOverrides) =>
+  invoke<Memo>("meeting_todo_to_memo", { meetingId, index, overrides });
 export const meetingAudioUrl = (id: number) =>
   /Windows|Android/i.test(navigator.userAgent) ? `http://wmrec.localhost/${id}.wav` : `wmrec://localhost/${id}.wav`;
 

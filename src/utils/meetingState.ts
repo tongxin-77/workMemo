@@ -37,8 +37,8 @@ export const rec = reactive({
 /** 会议页导航：detailId 为 null 时显示列表 */
 export const meetingNav = reactive({ detailId: null as number | null });
 
-/** 校正进度（会议 id → 0..1）；changed 自增 = 会议状态或说话人有变化，列表 / 详情据此刷新 */
-export const meetingLive = reactive({ progress: {} as Record<number, number>, changed: 0 });
+/** 校正进度（会议 id → 0..1）；changed 自增 = 会议状态或说话人有变化，列表 / 详情据此刷新；memos 自增 = 待办已转为任务，条目列表据此刷新 */
+export const meetingLive = reactive({ progress: {} as Record<number, number>, changed: 0, memos: 0 });
 
 export function beginRecording(m: Meeting, t0 = Date.now()) {
   Object.assign(rec, { meeting: m, t0, lines: [], speakers: {}, level: 0, silent: false, stopping: false });

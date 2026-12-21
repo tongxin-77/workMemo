@@ -932,7 +932,7 @@ workMemo/
 
 ## 19. 会议记录（进行中）
 
-> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。第 4 步：实时转写与说话人粗标（`transcribe.rs`，见 19.4）。第 5 步：会后离线说话人分离校正（`diarize.rs`，见 19.5）。第 6 步：会议页面（见 19.6），纪要和待办在后续步骤。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
+> 2026-12-21，第 3 步：数据表、录音落盘、录音播放协议。第 4 步：实时转写与说话人粗标（`transcribe.rs`，见 19.4）。第 5 步：会后离线说话人分离校正（`diarize.rs`，见 19.5）。第 6 步：会议页面（见 19.6）。第 7 步：AI 纪要与待办转任务（见 19.7）。代码：`db.rs`（迁移 4 → 5）、`meeting.rs`（数据访问、崩溃恢复、wmrec、命令）、`recorder.rs`（录音）、`lib.rs`、`api/index.ts`。音频只在本机处理。
 
 ### 19.1 数据表（迁移 4 → 5）
 
@@ -983,6 +983,16 @@ workMemo/
 - 列表：按开始时间倒序，显示标题、项目、日期、时长、状态（录音中 / 校正中 N% / 完成 / 失败），可重命名、删除（确认后删，录音中和校正中不能删）。新建：标题默认「会议 YYYY-MM-DD HH:mm」，项目可选（DictSelect），参会人数可选（1–100）。
 - 录音中：实时字幕按句追加，句前为说话人标签（颜色由 `utils/meeting.ts` 的 `speakerHue` 按 idx 取色相，经 CSS 变量 `--h` 区分深浅主题），在底部附近时自动滚到底；音量条（rms 按 -60..0 dB 映射）、时长、停止。收到 `meeting://silent` 时提示并可打开 `ms-settings:privacy-microphone`（capabilities 只为这一个地址放行 `opener:allow-open-url`）。收到 `stopped` 时弹出原因并进入详情。
 - 切页面不断录音：录音状态和事件监听放在模块级 store `utils/meetingState.ts`（`rec`、`meetingNav`、`meetingLive`），监听只注册一次、不随组件卸载取消，回到「会议」时直接显示 store 里的字幕。store 丢失（界面重新加载）而库里仍有 recording 的会议时，列表加载时用 `meetingGet` 接上已转写的句子。
-- 详情：标题、时间、时长、状态，校正中显示进度条；`meeting://corrected` 或校正结束后自动重新 `meetingGet`（进度事件只更新进度，不查库）。`<audio>` 用 `meetingAudioUrl`；逐句列表点击跳到该句开始播放，播放时按 `currentIndex`（二分找开始 ≤ t < 结束的句子，句间空隙不高亮）高亮当前句。说话人：改名、关联人员（`meeting_speaker_set`），句子上关联了人员显示人员名；校正中不可编辑。「重新校正」可填人数，调用 `meetingRediarize`。右侧「纪要和待办」为占位。
+- 详情：标题、时间、时长、状态，校正中显示进度条；`meeting://corrected` 或校正结束后自动重新 `meetingGet`（进度事件只更新进度，不查库）。`<audio>` 用 `meetingAudioUrl`；逐句列表点击跳到该句开始播放，播放时按 `currentIndex`（二分找开始 ≤ t < 结束的句子，句间空隙不高亮）高亮当前句。说话人：改名、关联人员（`meeting_speaker_set`），句子上关联了人员显示人员名；校正中不可编辑。「重新校正」可填人数，调用 `meetingRediarize`。右侧「纪要和待办」见 19.7。
 - 新命令 `meeting_speaker_set(meeting_id, idx, label?, person_id?)`：改 `meeting_speaker` 一行，整场生效（片段按 speaker_idx 引用）；label 为空恢复默认「说话人N」，person_id 为 null 取消关联；说话人不存在、人员不存在时报错且不改动。前端封装 `meetingSpeakerSet`。
 - 测试：`tests/meeting.test.ts`（说话人颜色、当前播放句、时间格式、状态文字、说话人名、音量条）、`tests/nav.test.ts`（会议导航），`meeting.rs` 单测 `set_speaker_renames_and_links_person`。
+
+### 19.7 AI 纪要与待办（第 7 步）
+
+- 只把转写文字发给设置里的 AI 接口（用户已确认），音频不出本机。只有 status = done 的会议可以生成，录音中、校正中、失败都拒绝；没有句子时报错；未配置 AI 时报与其他 AI 功能相同的「AI 未配置…」。
+- `meeting_summarize(id)`：逐句整理成「[m:ss] [说话人] 文字」（关联了人员用人员名，否则用 label，无说话人为「未识别」）。提示词 `ai::prompts::meeting_minutes(会议日期含星期, 清单)`：summary 为「议题 / 结论 / 分歧与待定」三节的 Markdown；todos 每项 `{title, content, owner, project, due_date, quote, time}`，owner / project 只能从启用清单选、选不到留空，相对日期按会议日期换算。time 是原话所在行的时间（让模型抄时间比算毫秒可靠），后端换算并对齐到最近的句子开始，存为 `start_ms`。
+- 校验（`clean_todos`）：无标题的丢弃；owner / project 不在清单里置空（别名换本名）；due_date 不是合法 YYYY-MM-DD 置空；字段缺失容错。结果覆盖写入 `summary` 和 `todos_json`（每项 `index`（生成时的下标）、`memo_id: null`）。
+- 长会议：逐句文字超过 `MINUTES_CHUNK_CHARS`（12000 字符，按字符数近似 token）时按时间顺序切段（不拆句），每段单独总结，再用 `prompts::MEETING_MERGE` 合并各段纪要；各段待办直接拼接后统一编号。ai.rs 没有上下文长度设置，所以用常量。请求超时 180 秒（其他 AI 功能 30 秒）。
+- `meeting_todo_to_memo(meeting_id, index, overrides?)`：建 type = task、status = todo、渠道「会议」的条目；提出人 / 项目按清单名称映射为 person_id / project_id，due_date 照填；内容为待办说明 +「来自会议《标题》 m:ss」+ 引用原话。overrides `{title, person_id, project_id, due_date}` 整组覆盖。建条目和回写 memo_id 在同一事务；已有 memo_id 且条目还在时直接返回该条目（条目被删了则重新创建）。批量由前端逐项调用。
+- 前端（`MeetingDetail.vue` 右侧）：「生成纪要」/「重新生成」（覆盖前确认），生成中 loading；纪要用 `MdView` 渲染；待办显示标题、负责人、项目、截止和原话，点原话从 start_ms 播放；「编辑」可改标题、负责人（DictSelect）、项目、截止日期后「转为任务」，已转换显示「已转为任务 #id」；「全部转为任务」。转换后 `meetingLive.memos` 自增，`MemoList` 据此刷新列表与计数。封装：`meetingSummarize`、`meetingTodoToMemo`；纯函数 `parseTodos`、`todoDraft`。
+- 测试：`meeting.rs` 覆盖显示名与时间格式、分段、AI 输出校验、mock AI 的完整总结（单段与多段合并）、状态拒绝、转任务的字段映射 / 来源文本 / memo_id 回写 / 幂等 / overrides；`tests/meeting.test.ts` 覆盖 `parseTodos`、`todoDraft`。
