@@ -357,6 +357,7 @@ pub fn to_list_query(f: &QueryFilter) -> db::ListQuery {
         created_to: f.created_to.clone(),
         completed_from: None,
         completed_to: None,
+        archived: None,
         page: 1,
         page_size: 0,
     }
@@ -685,6 +686,8 @@ mod tests {
             project_remote: false,
             claude_session_id: None,
             work_dir: None,
+            archived_at: None,
+            sort_key: None,
         }
     }
 

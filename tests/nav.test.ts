@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as nav from "../src/utils/scope.ts";
-import { addDays, groupOf } from "../src/utils/due.ts";
+import { addDays, archiveGroups, byDue, bySort, dropPlace, groupOf } from "../src/utils/due.ts";
 import type { Memo } from "../src/api/index.ts";
 
 const T = "2026-12-15";
@@ -53,4 +53,35 @@ test("待确认 = 有 AI 追问的条目，可与筛选行（含项目）组合"
   assert.equal(nav.buildQuery("all", {}, T)!.has_questions, null);
   assert.deepEqual(nav.scopePreset("questions"), { type: "", status: "" });
   assert.ok(nav.scopeFits("questions", "done"));
+});
+
+test("归档：其他范围排除已归档的，归档范围只看已归档的并可与筛选行组合", () => {
+  assert.equal(nav.buildQuery("all", {}, T)!.archived, null);
+  assert.equal(nav.buildQuery("today", {}, T)!.archived, null);
+  const q = nav.buildQuery("archive", { keyword: "报表", status: ["done"] }, T)!;
+  assert.equal(q.archived, "only");
+  assert.equal(q.keyword, "报表");
+  assert.deepEqual(q.status, ["done"]);
+  assert.deepEqual(nav.scopePreset("archive"), { type: "", status: "" });
+  assert.ok(nav.scopeFits("archive", "shelved"));
+});
+
+const mk = (id: number, sort_key: number | null, due_date: string | null = null, archived_at: string | null = null) =>
+  ({ id, sort_key, due_date, archived_at, priority: "medium" }) as Memo;
+
+test("组内排序：有 sort_key 的升序在前，都没有的按原规则", () => {
+  const rows = [mk(1, null, "2026-12-01"), mk(2, 5), mk(3, null, "2026-11-01"), mk(4, -1)];
+  rows.sort(bySort(byDue));
+  assert.deepEqual(rows.map((m) => m.id), [4, 2, 3, 1]);
+});
+
+test("归档视图按归档月份分组，新的在前", () => {
+  const g = archiveGroups([mk(1, null, null, "2026-11-30T10:00:00"), mk(2, null, null, "2026-12-02T09:00:00"), mk(3, null, null, "2026-12-20T09:00:00")]);
+  assert.deepEqual(g.map((x) => [x.name, x.rows.map((m) => m.id)]), [["2026年12月", [3, 2]], ["2026年11月", [1]]]);
+});
+
+test("拖动落点：上下相邻条目与新顺序", () => {
+  assert.deepEqual(dropPlace([1, 2, 3], 2), { before: 1, after: 3, group: [1, 2, 3] });
+  assert.deepEqual(dropPlace([2, 1, 3], 2), { before: null, after: 1, group: [2, 1, 3] });
+  assert.deepEqual(dropPlace([1, 3, 2], 2), { before: 3, after: null, group: [1, 3, 2] });
 });

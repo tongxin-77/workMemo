@@ -25,6 +25,8 @@ import {
   ai,
   aiEnrichMemo,
   aiParseQuery,
+  archiveFinished,
+  archiveMemo,
   dict,
   loadDict,
   getMemo,
@@ -42,6 +44,7 @@ import {
   deleteMemo,
   listMemos,
   listTags,
+  reorderMemo,
   setMemoStatus,
   type Memo,
   type MemoStatus,
@@ -248,7 +251,10 @@ async function openEdit(m: Memo, original: string | null = null) {
 
 // 查看详情（点行 / 卡片）：按 id 取最新数据，列表刷新后随之更新；条目已删除则关闭
 const detailId = ref<number | null>(null);
-const detailMemo = computed(() => (detailId.value == null ? null : all.value.find((m) => m.id === detailId.value) ?? null));
+// 已归档的条目不在 all 中（归档视图里打开详情），再到当前列表里找
+const detailMemo = computed(() =>
+  detailId.value == null ? null : (all.value.find((m) => m.id === detailId.value) ?? list.value.find((m) => m.id === detailId.value) ?? null),
+);
 const openDetail = (m: Memo) => (detailId.value = m.id);
 
 // 右键 / ⋯ / 菜单键打开的操作菜单（全局一个）
@@ -338,13 +344,17 @@ function removeChip(keys: (keyof QueryFilter)[]) {
   load();
 }
 
-async function changeStatus(m: Memo, status: MemoStatus) {
-  if (m.status === status) return;
+/** 返回是否已改成功（看板跨列拖动据此决定是否再写入落点顺序） */
+async function changeStatus(m: Memo, status: MemoStatus): Promise<boolean> {
+  if (m.status === status) return false;
   // 第 5 步：同步的禅道任务完成前先问本次消耗工时；取消则不改状态（看板卡片回到原列）
   let fin: { hours: number; comment: string } | undefined;
   if (status === "done" && isZentaoTask(m)) {
     const f = await askHours(m);
-    if (f == null) return load();
+    if (f == null) {
+      load();
+      return false;
+    }
     fin = f;
   }
   try {
@@ -355,6 +365,64 @@ async function changeStatus(m: Memo, status: MemoStatus) {
       await afterDone(r);
       await load();
     }
+    return true;
+  } catch (e) {
+    ElMessage.error(String(e));
+    load();
+    return false;
+  }
+}
+
+/** 不能拖动排序的原因（空 = 可以）：关键字搜索、AI 查询条件、归档视图 */
+const dragOff = computed(() =>
+  scope.value === "archive"
+    ? "归档视图不能拖动排序"
+    : aiOn.value && aiFilter.value
+      ? "AI 查询结果不能拖动排序，清除条件后再拖"
+      : filters.keyword.trim()
+        ? "搜索结果不能拖动排序，清空搜索后再拖"
+        : "",
+);
+
+async function reorder(m: Memo, before: number | null, after: number | null, group: number[]) {
+  try {
+    await reorderMemo(m.id, before, after, group);
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+  await load();
+}
+
+/** 看板跨列：先改状态（含工时 / 回写确认流程），成功后放在落点；不能排序时只改状态 */
+async function moveTo(m: Memo, status: MemoStatus, before: number | null, after: number | null, group: number[]) {
+  if ((await changeStatus(m, status)) && !dragOff.value) await reorder(m, before, after, group);
+}
+
+async function setArchived(m: Memo, archived: boolean) {
+  try {
+    await archiveMemo(m.id, archived);
+    ElMessage.success(archived ? "已归档，可在左侧「归档」中查看" : "已取消归档");
+    await load();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+/** 未归档的已完成 / 已搁置条目数（底栏“归档已完成”） */
+const finishedCount = computed(() => all.value.filter((m) => m.status === "done" || m.status === "shelved").length);
+async function archiveAll() {
+  try {
+    await ElMessageBox.confirm(`把 ${finishedCount.value} 条已完成、已搁置的条目移入归档？可在左侧「归档」中查看或取消归档。`, "归档已完成", {
+      confirmButtonText: "归档",
+      cancelButtonText: "取消",
+    });
+  } catch {
+    return;
+  }
+  try {
+    const n = await archiveFinished();
+    ElMessage.success(`已归档 ${n} 条`);
+    await load();
   } catch (e) {
     ElMessage.error(String(e));
   }
@@ -463,6 +531,7 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
   { key: "all", label: "全部", icon: '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>' },
   { key: "today", label: "今日到期", icon: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>' },
   { key: "questions", label: "待确认", icon: '<path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><path d="M10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 14.4v.1"/>' },
+  { key: "archive", label: "归档", icon: '<rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5 8.5v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-10M10 12.5h4"/>' },
 ];
 </script>
 
@@ -607,8 +676,9 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
       </div>
 
       <div class="content">
-        <div v-if="view === 'timeline'" class="tl">
-          <TimelineView :list="list" :flash-id="flashId" :pending="pending" :all-done="onlyDone(currentFilter())" @detail="openDetail" @menu="openMenu" @status="changeStatus" @answered="load" @retry="retryWriteback" />
+        <!-- 归档视图固定用按月分组的列表（看板也显示它） -->
+        <div v-if="view === 'timeline' || scope === 'archive'" class="tl">
+          <TimelineView :list="list" :flash-id="flashId" :pending="pending" :all-done="onlyDone(currentFilter())" :archive="scope === 'archive'" :drag-off="dragOff" @detail="openDetail" @menu="openMenu" @status="changeStatus" @answered="load" @retry="retryWriteback" @reorder="reorder" />
           <aside class="side">
             <div class="card-g big">
               <h3>今天 · {{ headDate }}</h3>
@@ -632,14 +702,20 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
             </div>
           </aside>
         </div>
-        <BoardView v-else :list="list" :flash-id="flashId" :pending="pending" @detail="openDetail" @menu="openMenu" @status="changeStatus" @answered="load" @retry="retryWriteback" />
+        <BoardView v-else :list="list" :flash-id="flashId" :pending="pending" :drag-off="dragOff" @detail="openDetail" @menu="openMenu" @answered="load" @retry="retryWriteback" @reorder="reorder" @move="moveTo" />
       </div>
 
       <footer class="foot">
-        <span>显示 {{ list.length }} 条 / 共 {{ all.length }} 条</span>
+        <span v-if="scope === 'archive'">已归档 {{ list.length }} 条</span>
+        <span v-else>显示 {{ list.length }} 条 / 共 {{ all.length }} 条</span>
         <!-- 看板没有右侧今天卡片，日期与未完成数放在底栏 -->
-        <span v-if="view === 'board'">{{ headDate }} · {{ stats.open }} 项未完成</span>
-        <span class="right">{{ view === "timeline" ? "点条目看详情 · 右键更多操作 · 圆圈勾选即完成" : "拖动卡片切换状态 · 点卡片看详情 · 右键更多操作" }}</span>
+        <span v-if="view === 'board' && scope !== 'archive'">{{ headDate }} · {{ stats.open }} 项未完成</span>
+        <button v-if="finishedCount && scope !== 'archive'" class="link" title="把已完成、已搁置的条目移入归档" @click="archiveAll">归档已完成（{{ finishedCount }}）</button>
+        <span class="right">
+          <template v-if="scope === 'archive'">已归档的条目 · 按归档月份分组 · 右键取消归档</template>
+          <template v-else-if="dragOff">{{ dragOff }}{{ view === "board" ? "（拖到另一列仍可切换状态）" : "" }}</template>
+          <template v-else>{{ view === "timeline" ? "拖动可在组内排序 · 点条目看详情 · 右键更多操作" : "列内拖动排序 · 拖到另一列切换状态 · 右键更多操作" }}</template>
+        </span>
       </footer>
     </section>
 
@@ -647,8 +723,8 @@ const SCOPES: { key: Scope; label: string; icon: string }[] = [
 
     <button class="toast" :class="{ show: toast.show, link: !!toast.cb }" tabindex="-1" @click="onToast">{{ toast.text }}</button>
 
-    <MemoDetail :memo="detailMemo" @close="detailId = null" @edit="openEdit" @status="changeStatus" @delete="removeMemo" @retry="retryWriteback" />
-    <MemoCtxMenu :memo="ctx.memo" :x="ctx.x" :y="ctx.y" @close="ctx.memo = null" @detail="openDetail" @edit="openEdit" @status="changeStatus" @delete="removeMemo" />
+    <MemoDetail :memo="detailMemo" @close="detailId = null" @edit="openEdit" @status="changeStatus" @delete="removeMemo" @retry="retryWriteback" @archive="setArchived" />
+    <MemoCtxMenu :memo="ctx.memo" :x="ctx.x" :y="ctx.y" @close="ctx.memo = null" @detail="openDetail" @edit="openEdit" @status="changeStatus" @delete="removeMemo" @archive="setArchived" />
     <MemoDialog
       v-model="dialogVisible"
       :memo="editing"

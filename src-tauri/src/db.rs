@@ -86,8 +86,17 @@ ALTER TABLE memo ADD COLUMN work_dir          TEXT;
 PRAGMA user_version = 3;
 ";
 
+/// 迁移：user_version 3 → 4（归档与拖动排序）：archived_at 非空 = 已归档；sort_key 为组内手动顺序（升序，空值排后）
+const MIGRATION_4: &str = "
+ALTER TABLE memo ADD COLUMN archived_at TEXT;
+ALTER TABLE memo ADD COLUMN sort_key    REAL;
+CREATE INDEX IF NOT EXISTS idx_memo_archived ON memo(archived_at);
+CREATE INDEX IF NOT EXISTS idx_memo_sort_key ON memo(sort_key);
+PRAGMA user_version = 4;
+";
+
 /// 按版本号依次执行的迁移；下标 i 的脚本把 user_version 从 i 升到 i + 1
-const MIGRATIONS: [&str; 3] = [MIGRATION_1, MIGRATION_2, MIGRATION_3];
+const MIGRATIONS: [&str; 4] = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
 
 /// memo 别名 m，LEFT JOIN 项目 p、人员 pe（名称只读）
 const COLUMNS: &str = "m.id, m.title, m.content, m.type, m.status, m.priority, m.source_channel, \
@@ -95,7 +104,7 @@ const COLUMNS: &str = "m.id, m.title, m.content, m.type, m.status, m.priority, m
                        m.project_id, p.name, p.active, m.person_id, pe.name, m.ai_questions, \
                        m.source, m.external_type, m.external_id, m.external_url, m.synced_at, \
                        m.sync_error, m.pending_writeback, m.local_note, m.project_remote, \
-                       m.claude_session_id, m.work_dir";
+                       m.claude_session_id, m.work_dir, m.archived_at, m.sort_key";
 const FROM: &str = "memo m LEFT JOIN project p ON p.id = m.project_id LEFT JOIN person pe ON pe.id = m.person_id";
 
 /// A5 追问（设计文档 5.2 A1）：挂在条目上，用户点选回答或忽略
@@ -152,6 +161,10 @@ pub struct Memo {
     /// §15：关联的 Claude Code 会话 id 与任务目录（该会话的 cwd 或新开会话时所选目录）
     pub claude_session_id: Option<String>,
     pub work_dir: Option<String>,
+    /// 归档时间；非空 = 已归档（只有已完成 / 已搁置的能归档，改回未完成时清空）
+    pub archived_at: Option<String>,
+    /// 组内手动顺序（升序，空值排在后面）
+    pub sort_key: Option<f64>,
 }
 
 impl Memo {
@@ -250,6 +263,9 @@ pub struct ListQuery {
     pub completed_from: Option<String>,
     #[serde(default)]
     pub completed_to: Option<String>,
+    /// 归档：空 / "exclude" = 排除已归档（默认），"only" = 只看已归档，"all" = 不限
+    #[serde(default)]
+    pub archived: Option<String>,
     #[serde(default = "default_page")]
     pub page: i64,
     #[serde(default = "default_page_size")]
@@ -340,6 +356,8 @@ fn row_to_memo(row: &Row) -> rusqlite::Result<Memo> {
         project_remote: row.get::<_, i64>(26)? != 0,
         claude_session_id: row.get(27)?,
         work_dir: row.get(28)?,
+        archived_at: row.get(29)?,
+        sort_key: row.get(30)?,
     })
 }
 
@@ -458,6 +476,12 @@ fn where_clause(q: &ListQuery) -> Result<(String, Vec<Value>), String> {
     if q.has_questions == Some(true) {
         conds.push("m.ai_questions IS NOT NULL".into());
     }
+    match opt(&q.archived).unwrap_or("exclude") {
+        "exclude" => conds.push("m.archived_at IS NULL".into()),
+        "only" => conds.push("m.archived_at IS NOT NULL".into()),
+        "all" => {}
+        a => return Err(format!("未知归档条件：{a}")),
+    }
     let sql = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
     Ok((sql, args))
 }
@@ -474,7 +498,7 @@ pub fn list_memos(conn: &Connection, q: &ListQuery) -> Result<ListResult, String
     let mut sql = format!(
         "SELECT {COLUMNS} FROM {FROM} {where_sql}
          ORDER BY CASE WHEN m.status IN ('todo', 'doing') THEN 0 ELSE 1 END,
-                  m.due_date IS NULL, m.due_date ASC, m.created_at DESC, m.id DESC"
+                  m.sort_key IS NULL, m.sort_key ASC, m.due_date IS NULL, m.due_date ASC, m.created_at DESC, m.id DESC"
     );
     if q.page_size > 0 {
         let size = q.page_size.min(200);
@@ -520,9 +544,9 @@ pub fn create_memo(conn: &Connection, m: &MemoInput) -> Result<Memo, String> {
     conn.execute(
         &format!(
             "INSERT INTO memo (title, content, type, status, priority, project_id, person_id,
-                               source_channel, due_date, tags, local_note, completed_at)
+                               source_channel, due_date, tags, local_note, completed_at, sort_key)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                     CASE WHEN ?4 = 'done' THEN {NOW} ELSE NULL END)"
+                     CASE WHEN ?4 = 'done' THEN {NOW} ELSE NULL END, {TOP_SORT_KEY})"
         ),
         params![
             m.title.trim(),
@@ -551,6 +575,14 @@ fn completed_at_expr(status_param: &str) -> String {
               ELSE NULL END"
     )
 }
+
+/// 改回未完成（todo / doing）时取消归档。UPDATE 中引用的 archived_at 为更新前的旧值
+fn archived_expr(status_param: &str) -> String {
+    format!("archived_at = CASE WHEN {status_param} IN ('todo', 'doing') THEN NULL ELSE archived_at END")
+}
+
+/// 新条目排在组内顶部：当前最小 sort_key - 1（同步新建的远端条目同样使用）
+pub(crate) const TOP_SORT_KEY: &str = "(SELECT COALESCE(MIN(sort_key), 1) - 1 FROM memo)";
 
 /// 第 5 步完成回写（13.4）：同步条目变为 done 时排队回写（pending_writeback = '{}'，禅道工时由调用方补上）；
 /// 改回其他状态时取消待回写并清掉回写失败的提示。本地条目永远为 NULL。
@@ -584,10 +616,11 @@ pub fn update_memo(conn: &Connection, id: i64, m: &MemoInput) -> Result<Memo, St
             "UPDATE memo SET title = ?1, content = ?2, type = ?3, status = ?4, priority = ?5,
                     project_id = ?6, person_id = ?7, source_channel = ?8, due_date = ?9, tags = ?10,
                     local_note = COALESCE(?12, local_note),
-                    completed_at = {}, {}, updated_at = {NOW}
+                    completed_at = {}, {}, {}, updated_at = {NOW}
              WHERE id = ?11",
             completed_at_expr("?4"),
-            writeback_expr("?4")
+            writeback_expr("?4"),
+            archived_expr("?4")
         ),
         params![
             m.title.trim(),
@@ -638,9 +671,10 @@ pub fn set_memo_status(conn: &Connection, id: i64, status: &str) -> Result<Memo,
     let n = conn
         .execute(
             &format!(
-                "UPDATE memo SET status = ?1, completed_at = {}, {}, updated_at = {NOW} WHERE id = ?2",
+                "UPDATE memo SET status = ?1, completed_at = {}, {}, {}, updated_at = {NOW} WHERE id = ?2",
                 completed_at_expr("?1"),
-                writeback_expr("?1")
+                writeback_expr("?1"),
+                archived_expr("?1")
             ),
             params![status, id],
         )
@@ -649,6 +683,82 @@ pub fn set_memo_status(conn: &Connection, id: i64, status: &str) -> Result<Memo,
         return Err(format!("条目 {id} 不存在"));
     }
     get_memo(conn, id)
+}
+
+/// 归档 / 取消归档（只有已完成、已搁置的能归档；不改 updated_at，不影响同步的改动检测）
+pub fn archive_memo(conn: &Connection, id: i64, archived: bool) -> Result<Memo, String> {
+    let m = get_memo(conn, id)?;
+    if archived {
+        if !["done", "shelved"].contains(&m.status.as_str()) {
+            return Err("只有已完成或已搁置的条目可以归档".into());
+        }
+        conn.execute(&format!("UPDATE memo SET archived_at = COALESCE(archived_at, {NOW}) WHERE id = ?1"), [id])
+    } else {
+        conn.execute("UPDATE memo SET archived_at = NULL WHERE id = ?1", [id])
+    }
+    .map_err(|e| e.to_string())?;
+    get_memo(conn, id)
+}
+
+/// 一键归档：所有未归档的已完成、已搁置条目；返回归档条数
+pub fn archive_finished(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        &format!("UPDATE memo SET archived_at = {NOW} WHERE status IN ('done', 'shelved') AND archived_at IS NULL"),
+        [],
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 自动归档：设置“完成 N 天后自动归档”（N <= 0 = 关闭），完成日期 <= 今天 - N 天的已完成条目归档；返回归档条数
+pub fn auto_archive(conn: &Connection) -> Result<usize, String> {
+    let n = auto_archive_days(conn)?;
+    if n <= 0 {
+        return Ok(0);
+    }
+    conn.execute(
+        &format!(
+            "UPDATE memo SET archived_at = {NOW}
+             WHERE status = 'done' AND archived_at IS NULL AND completed_at IS NOT NULL
+               AND substr(completed_at, 1, 10) <= date('now', 'localtime', ?1)"
+        ),
+        [format!("-{n} days")],
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 拖动排序：把 id 放到 before（上一条）与 after（下一条）之间，取两者 sort_key 的中间值；
+/// 放到组首 / 组尾时取相邻值 ∓ 1。相邻条目没有 sort_key 或间隔过小（< 1e-6）时，
+/// 把 group（拖动后该组的显示顺序，含 id）依次编号为 1..n。只写入涉及的行，不改 updated_at
+pub fn reorder_memo(conn: &Connection, id: i64, before: Option<i64>, after: Option<i64>, group: &[i64]) -> Result<(), String> {
+    let key = |i: i64| -> Result<Option<f64>, String> {
+        conn.query_row("SELECT sort_key FROM memo WHERE id = ?1", [i], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("条目 {i} 不存在"))
+    };
+    key(id)?;
+    let (b, a) = (before.map(key).transpose()?, after.map(key).transpose()?);
+    let new = match (b, a) {
+        (None, None) => return Ok(()),
+        (Some(Some(x)), Some(Some(y))) => (y - x >= 1e-6).then_some((x + y) / 2.0),
+        (Some(Some(x)), None) => Some(x + 1.0),
+        (None, Some(Some(y))) => Some(y - 1.0),
+        _ => None,
+    };
+    if let Some(k) = new {
+        conn.execute("UPDATE memo SET sort_key = ?1 WHERE id = ?2", params![k, id]).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    for x in std::iter::once(id).chain(before).chain(after) {
+        if !group.contains(&x) {
+            return Err("排序所在分组不完整，请刷新后重试".into());
+        }
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (i, gid) in group.iter().enumerate() {
+        conn.execute("UPDATE memo SET sort_key = ?1 WHERE id = ?2", params![(i + 1) as f64, gid]).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn clean_opt(v: Option<&str>) -> Option<String> {
@@ -969,6 +1079,12 @@ pub(crate) const KEY_ZT_PASSWORD: &str = "zentao_password";
 pub(crate) const KEY_ZT_PROJECTS: &str = "zentao_projects";
 /// §16：已推送到禅道的飞书记录（JSON 数组，元素为 external_id = app_token/table_id/record_id）；同步飞书时跳过，不再更新也不重新新建
 pub(crate) const KEY_FS_TRANSFERRED: &str = "feishu_transferred";
+/// 完成 N 天后自动归档；0 / 未设置 = 关闭
+const KEY_AUTO_ARCHIVE_DAYS: &str = "auto_archive_days";
+
+fn auto_archive_days(conn: &Connection) -> Result<i64, String> {
+    Ok(get_setting(conn, KEY_AUTO_ARCHIVE_DAYS)?.parse().unwrap_or(0))
+}
 
 /// 选中的一个禅道项目；name 为保存时禅道上的项目名（同步条目的项目名即取它）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1040,6 +1156,8 @@ pub struct Settings {
     pub zentao_account: String,
     pub zentao_password: String,
     pub zentao_projects: Vec<ZentaoProject>,
+    /// 完成 N 天后自动归档，0 = 关闭
+    pub auto_archive_days: i64,
 }
 
 /// 保存设置：ai_api_key / feishu_app_secret / zentao_password 为空或缺省表示不修改，对应 *_clear = true 时删除；
@@ -1078,6 +1196,8 @@ pub struct SettingsInput {
     pub zentao_password_clear: bool,
     #[serde(default)]
     pub zentao_projects: Option<Vec<ZentaoProject>>,
+    #[serde(default)]
+    pub auto_archive_days: Option<i64>,
 }
 
 /// 掩码：sk-abcdef123456 → sk-****3456；过短的只显示 ****
@@ -1172,6 +1292,7 @@ pub fn get_settings(conn: &Connection) -> Result<Settings, String> {
         zentao_account: get_setting(conn, KEY_ZT_ACCOUNT)?,
         zentao_password: mask_password(&get_setting(conn, KEY_ZT_PASSWORD)?),
         zentao_projects: zentao_projects(conn)?,
+        auto_archive_days: auto_archive_days(conn)?,
     })
 }
 
@@ -1225,7 +1346,13 @@ pub fn save_settings(conn: &Connection, s: &SettingsInput) -> Result<Settings, S
             return Err("禅道服务器地址需以 http:// 或 https:// 开头".into());
         }
     }
+    if s.auto_archive_days.is_some_and(|n| !(0..=3650).contains(&n)) {
+        return Err("自动归档天数需为 0~3650（0 = 关闭）".into());
+    }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if let Some(n) = s.auto_archive_days {
+        set_setting(conn, KEY_AUTO_ARCHIVE_DAYS, &n.to_string())?;
+    }
     set_setting(conn, KEY_BASE_URL, s.ai_base_url.trim().trim_end_matches('/'))?;
     set_setting(conn, KEY_MODEL, s.ai_model.trim())?;
     save_secret(conn, KEY_API_KEY, &s.ai_api_key, s.ai_api_key_clear)?;
@@ -1746,7 +1873,7 @@ mod tests {
         }
         assert_eq!(user_version(&c).unwrap(), 0);
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3); // 0 → 1 → 2 → 3 依次迁到最新
+        assert_eq!(user_version(&c).unwrap(), 4); // 0 → 1 → 2 → 3 → 4 依次迁到最新
         assert!(!cols(&c).contains(&"source_person".to_string()), "旧列已删除");
         assert!(cols(&c).contains(&"ai_questions".to_string()));
         let people: Vec<String> = list_dict(&c, "person", true).unwrap().into_iter().map(|p| p.name).collect();
@@ -1763,7 +1890,7 @@ mod tests {
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3); // 0 → 1 → 2 → 3 依次迁到最新
+        assert_eq!(user_version(&c).unwrap(), 4); // 0 → 1 → 2 → 3 → 4 依次迁到最新
         assert_eq!(list_dict(&c, "person", true).unwrap().len(), 2);
         assert_eq!(list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total, 5);
         let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
@@ -1794,7 +1921,7 @@ mod tests {
         };
 
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3);
+        assert_eq!(user_version(&c).unwrap(), 4);
         for col in ["source", "external_type", "external_id", "external_url", "synced_at", "sync_error", "pending_writeback", "local_note", "project_remote"] {
             assert!(cols(&c).contains(&col.to_string()), "{col}");
         }
@@ -1820,7 +1947,7 @@ mod tests {
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3);
+        assert_eq!(user_version(&c).unwrap(), 4);
         assert_eq!(list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total, 3);
     }
 
@@ -1873,19 +2000,20 @@ mod tests {
         let settings = snapshot(&c, "setting", None);
 
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3);
-        assert_eq!(cols(&c).len(), ncols + 2);
-        assert!(cols(&c).ends_with(&["claude_session_id".to_string(), "work_dir".to_string()]));
+        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(cols(&c).len(), ncols + 4);
+        assert!(cols(&c).ends_with(&["claude_session_id", "work_dir", "archived_at", "sort_key"].map(String::from)));
         assert_eq!(snapshot(&c, "memo", Some(ncols)), before, "原有列逐字段不变");
         assert_eq!(snapshot(&c, "setting", None), settings);
         let all = list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().list;
         assert!(all.iter().all(|m| m.claude_session_id.is_none() && m.work_dir.is_none()));
+        assert!(all.iter().all(|m| m.archived_at.is_none() && m.sort_key.is_none()), "旧条目未归档、无手动顺序");
 
         // 再次启动：no-op
         init(&c).unwrap();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3);
-        assert_eq!(cols(&c).len(), ncols + 2);
+        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(cols(&c).len(), ncols + 4);
         assert_eq!(all.len(), 2);
     }
 
@@ -1909,17 +2037,17 @@ mod tests {
         let ncols = cols(&c).len();
         let before: Vec<Vec<String>> = tables.iter().map(|t| snapshot(&c, t, if *t == "memo" { Some(ncols) } else { None })).collect();
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3);
+        assert_eq!(user_version(&c).unwrap(), 4);
         for (t, b) in tables.iter().zip(&before) {
             assert_eq!(&snapshot(&c, t, if *t == "memo" { Some(ncols) } else { None }), b, "{t} 不变");
         }
         let n = list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap().total;
         init(&c).unwrap();
-        assert_eq!(user_version(&c).unwrap(), 3);
+        assert_eq!(user_version(&c).unwrap(), 4);
         let fk: Vec<String> = { let mut st = c.prepare("PRAGMA foreign_key_check").unwrap(); st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect() };
         assert!(fk.is_empty());
         let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
-        println!("real backup copy: user_version {v0} -> 3, memo rows {n}, memo cols {ncols} -> {}, integrity {ok}", cols(&c).len());
+        println!("real backup copy: user_version {v0} -> 4, memo rows {n}, memo cols {ncols} -> {}, integrity {ok}", cols(&c).len());
     }
 
     #[test]
@@ -2271,5 +2399,206 @@ mod tests {
         let r = answer_ai_question(&c, m.id, "type", Some("requirement")).unwrap();
         assert_eq!(r.r#type, "task");
         assert!(r.updated_at >= m.updated_at);
+    }
+
+    // ---- 归档 / 拖动排序（迁移 3 → 4） ----
+
+    #[test]
+    fn migration_v3_to_v4_adds_columns_and_indexes() {
+        let c = v2_db();
+        c.execute_batch(&format!("BEGIN;\n{MIGRATION_3}\nCOMMIT;")).unwrap();
+        c.execute("INSERT INTO memo (title, type, status) VALUES ('旧条目', 'task', 'done')", []).unwrap();
+        let ncols = cols(&c).len();
+        let before = snapshot(&c, "memo", None);
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 4);
+        assert_eq!(snapshot(&c, "memo", Some(ncols)), before, "原有列逐字段不变");
+        let idx: Vec<String> = {
+            let mut st = c.prepare("SELECT name FROM pragma_index_list('memo')").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert!(idx.contains(&"idx_memo_archived".into()) && idx.contains(&"idx_memo_sort_key".into()), "{idx:?}");
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 4);
+    }
+
+    fn archived_titles(c: &Connection, archived: &str) -> Vec<String> {
+        titles(c, &format!(r#"{{"archived":"{archived}","page_size":0}}"#))
+    }
+
+    #[test]
+    fn archive_and_unarchive() {
+        let c = conn();
+        let done = create_memo(&c, &input("已完成", "done")).unwrap();
+        let todo = create_memo(&c, &input("待处理", "todo")).unwrap();
+        c.execute("UPDATE memo SET updated_at = '2026-01-01T00:00:00' WHERE id = ?1", [done.id]).unwrap();
+        let a = archive_memo(&c, done.id, true).unwrap();
+        assert!(a.archived_at.is_some());
+        assert_eq!(a.updated_at, "2026-01-01T00:00:00", "归档不改 updated_at");
+        let at = a.archived_at.clone();
+        assert_eq!(archive_memo(&c, done.id, true).unwrap().archived_at, at, "重复归档保留原时间");
+        assert!(archive_memo(&c, todo.id, true).unwrap_err().contains("已完成或已搁置"));
+        assert!(archive_memo(&c, 999, true).is_err());
+        assert!(archive_memo(&c, done.id, false).unwrap().archived_at.is_none());
+    }
+
+    #[test]
+    fn archive_finished_only_touches_done_and_shelved() {
+        let c = conn();
+        for (t, st) in [("a", "todo"), ("b", "doing"), ("c", "done"), ("d", "shelved")] {
+            create_memo(&c, &input(t, st)).unwrap();
+        }
+        assert_eq!(archive_finished(&c).unwrap(), 2);
+        assert_eq!(archived_titles(&c, "only"), sorted(&["c", "d"]));
+        assert_eq!(archive_finished(&c).unwrap(), 0, "已归档的不再计入");
+    }
+
+    #[test]
+    fn reopening_clears_archived_at() {
+        let c = conn();
+        let m = create_memo(&c, &input("事项", "done")).unwrap();
+        archive_memo(&c, m.id, true).unwrap();
+        assert!(set_memo_status(&c, m.id, "shelved").unwrap().archived_at.is_some(), "done → shelved 仍归档");
+        assert!(set_memo_status(&c, m.id, "todo").unwrap().archived_at.is_none(), "改回 todo 清空");
+        set_memo_status(&c, m.id, "done").unwrap();
+        archive_memo(&c, m.id, true).unwrap();
+        assert!(update_memo(&c, m.id, &input("事项", "done")).unwrap().archived_at.is_some(), "整体更新保持 done 不动归档");
+        assert!(update_memo(&c, m.id, &input("事项", "doing")).unwrap().archived_at.is_none(), "整体更新改回 doing 清空");
+    }
+
+    #[test]
+    fn list_excludes_archived_by_default() {
+        let c = conn();
+        seed(&c);
+        archive_finished(&c).unwrap(); // 统计口径调整（done）、调研自动更新（shelved）
+        assert_eq!(titles(&c, "{}"), sorted(&["导出报表加一列", "整理资料清单", "修复首页样式"]));
+        assert_eq!(titles(&c, r#"{"archived":"exclude"}"#).len(), 3);
+        assert_eq!(archived_titles(&c, "only"), sorted(&["统计口径调整", "调研自动更新"]));
+        assert_eq!(archived_titles(&c, "all").len(), 5);
+        // 归档视图可搜索
+        assert_eq!(titles(&c, r#"{"archived":"only","keyword":"口径"}"#), sorted(&["统计口径调整"]));
+        assert!(list_memos(&c, &serde_json::from_str(r#"{"archived":"bogus"}"#).unwrap()).is_err());
+        // 总结照常统计已归档的
+        let id = list_memos(&c, &serde_json::from_str(r#"{"archived":"only","keyword":"口径"}"#).unwrap()).unwrap().list[0].id;
+        c.execute("UPDATE memo SET completed_at = '2026-12-14T10:00:00' WHERE id = ?1", [id]).unwrap();
+        assert_eq!(summary_items(&c, "2026-12-14", "2026-12-14").unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn auto_archive_boundary() {
+        let c = conn();
+        let mk = |title: &str, status: &str, days_ago: i64| {
+            let m = create_memo(&c, &input(title, status)).unwrap();
+            c.execute(
+                "UPDATE memo SET completed_at = strftime('%Y-%m-%dT23:59:59', 'now', 'localtime', ?1) WHERE id = ?2",
+                params![format!("-{days_ago} days"), m.id],
+            )
+            .unwrap();
+        };
+        mk("3 天前完成", "done", 3);
+        mk("2 天前完成", "done", 2);
+        mk("10 天前搁置", "shelved", 10);
+        assert_eq!(auto_archive(&c).unwrap(), 0, "默认关闭");
+        save_settings(&c, &settings(r#"{"ai_base_url":"","ai_model":"","auto_archive_days":3}"#)).unwrap();
+        assert_eq!(get_settings(&c).unwrap().auto_archive_days, 3);
+        assert_eq!(auto_archive(&c).unwrap(), 1);
+        assert_eq!(archived_titles(&c, "only"), sorted(&["3 天前完成"]), "恰好 N 天归档，N-1 天不归档，搁置的不自动归档");
+        save_settings(&c, &settings(r#"{"ai_base_url":"","ai_model":"","auto_archive_days":0}"#)).unwrap();
+        c.execute("UPDATE memo SET archived_at = NULL", []).unwrap();
+        assert_eq!(auto_archive(&c).unwrap(), 0, "0 = 关闭");
+        assert!(save_settings(&c, &settings(r#"{"ai_base_url":"","ai_model":"","auto_archive_days":-1}"#)).is_err());
+        // 只改 AI 配置（缺省该项）时保持原值
+        save_settings(&c, &settings(r#"{"ai_base_url":"","ai_model":"","auto_archive_days":7}"#)).unwrap();
+        save_settings(&c, &settings(r#"{"ai_base_url":"","ai_model":""}"#)).unwrap();
+        assert_eq!(get_settings(&c).unwrap().auto_archive_days, 7);
+    }
+
+    fn sk(c: &Connection, id: i64) -> Option<f64> {
+        get_memo(c, id).unwrap().sort_key
+    }
+
+    #[test]
+    fn new_items_go_to_top() {
+        let c = conn();
+        let a = create_memo(&c, &input("a", "todo")).unwrap();
+        let b = create_memo(&c, &input("b", "todo")).unwrap();
+        assert_eq!((a.sort_key, b.sort_key), (Some(0.0), Some(-1.0)));
+        c.execute("UPDATE memo SET sort_key = -10.5 WHERE id = ?1", [a.id]).unwrap();
+        assert_eq!(create_memo(&c, &input("c", "todo")).unwrap().sort_key, Some(-11.5));
+        // 有 sort_key 的排在无 sort_key 的（旧条目）前面，无 sort_key 的再按截止日期
+        let mut old = input("旧条目早截止", "todo");
+        old.due_date = Some("2026-01-01".into());
+        let old = create_memo(&c, &old).unwrap();
+        c.execute("UPDATE memo SET sort_key = NULL WHERE id = ?1", [old.id]).unwrap();
+        let r = list_memos(&c, &ListQuery { page_size: 0, ..Default::default() }).unwrap();
+        let t: Vec<_> = r.list.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(t, ["c", "a", "b", "旧条目早截止"]);
+    }
+
+    #[test]
+    fn reorder_between_and_at_ends() {
+        let c = conn();
+        let ids: Vec<i64> = ["a", "b", "c"].iter().map(|t| create_memo(&c, &input(t, "todo")).unwrap().id).collect();
+        let (a, b, cc) = (ids[0], ids[1], ids[2]);
+        for (id, k) in [(a, 1.0), (b, 2.0), (cc, 3.0)] {
+            c.execute("UPDATE memo SET sort_key = ?1, updated_at = '2026-01-01T00:00:00' WHERE id = ?2", params![k, id]).unwrap();
+        }
+        // c 放到 a、b 之间 → 中间值
+        reorder_memo(&c, cc, Some(a), Some(b), &[]).unwrap();
+        assert_eq!(sk(&c, cc), Some(1.5));
+        // a 放到最后 → 上一条 + 1
+        reorder_memo(&c, a, Some(b), None, &[]).unwrap();
+        assert_eq!(sk(&c, a), Some(3.0));
+        // b 放到最前 → 下一条 - 1
+        reorder_memo(&c, b, None, Some(cc), &[]).unwrap();
+        assert_eq!(sk(&c, b), Some(0.5));
+        assert_eq!(get_memo(&c, b).unwrap().updated_at, "2026-01-01T00:00:00", "不改 updated_at");
+        // 组里只有自己：不动
+        reorder_memo(&c, b, None, None, &[]).unwrap();
+        assert_eq!(sk(&c, b), Some(0.5));
+        assert!(reorder_memo(&c, 999, None, Some(a), &[]).is_err());
+    }
+
+    #[test]
+    fn reorder_initializes_null_keys_by_group_order() {
+        let c = conn();
+        let ids: Vec<i64> = ["a", "b", "c", "d"].iter().map(|t| create_memo(&c, &input(t, "todo")).unwrap().id).collect();
+        let other = create_memo(&c, &input("别组", "done")).unwrap();
+        c.execute("UPDATE memo SET sort_key = NULL WHERE id <> ?1", [other.id]).unwrap();
+        let (a, b, cc, d) = (ids[0], ids[1], ids[2], ids[3]);
+        // 显示顺序 a b c d，把 d 拖到 a、b 之间 → 新顺序 a d b c
+        let group = [a, d, b, cc];
+        reorder_memo(&c, d, Some(a), Some(b), &group).unwrap();
+        assert_eq!([a, d, b, cc].map(|i| sk(&c, i)), [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]);
+        assert_eq!(sk(&c, other.id), other.sort_key, "其他组不写");
+        // 分组不完整：报错且不写
+        c.execute("UPDATE memo SET sort_key = NULL", []).unwrap();
+        assert!(reorder_memo(&c, d, Some(a), Some(b), &[a, b]).is_err());
+        assert_eq!(sk(&c, a), None);
+        // 只有一侧为空：同样初始化
+        c.execute("UPDATE memo SET sort_key = 5 WHERE id = ?1", [a]).unwrap();
+        reorder_memo(&c, cc, Some(a), Some(b), &[a, cc, b, d]).unwrap();
+        assert_eq!([a, cc, b, d].map(|i| sk(&c, i)), [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]);
+    }
+
+    #[test]
+    fn reorder_renumbers_when_gap_too_small() {
+        let c = conn();
+        let ids: Vec<i64> = ["a", "b", "c"].iter().map(|t| create_memo(&c, &input(t, "todo")).unwrap().id).collect();
+        let (a, b, cc) = (ids[0], ids[1], ids[2]);
+        for (id, k) in [(a, 1.0), (b, 1.0 + 5e-7), (cc, 9.0)] {
+            c.execute("UPDATE memo SET sort_key = ?1 WHERE id = ?2", params![k, id]).unwrap();
+        }
+        reorder_memo(&c, cc, Some(a), Some(b), &[a, cc, b]).unwrap();
+        assert_eq!([a, cc, b].map(|i| sk(&c, i)), [Some(1.0), Some(2.0), Some(3.0)]);
+        // 反复二分直到间隔过小也能继续正确插入
+        for _ in 0..60 {
+            reorder_memo(&c, cc, Some(a), Some(b), &[a, cc, b]).unwrap();
+            let (x, y, z) = (sk(&c, a).unwrap(), sk(&c, cc).unwrap(), sk(&c, b).unwrap());
+            assert!(x < y && y < z, "{x} {y} {z}");
+            reorder_memo(&c, b, Some(a), Some(cc), &[a, b, cc]).unwrap();
+            let (x, y, z) = (sk(&c, a).unwrap(), sk(&c, b).unwrap(), sk(&c, cc).unwrap());
+            assert!(x < y && y < z, "{x} {y} {z}");
+        }
     }
 }

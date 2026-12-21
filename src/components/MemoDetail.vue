@@ -13,7 +13,7 @@ import SyncWarn from "./SyncWarn.vue";
 
 // 查看详情（右侧抽屉，只读）：点行 / 卡片打开；编辑走原编辑弹窗（叠在抽屉上，保存后这里随列表刷新）
 const props = defineProps<{ memo: Memo | null }>();
-const emit = defineEmits<{ close: []; edit: [Memo]; status: [Memo, MemoStatus]; delete: [Memo]; retry: [Memo] }>();
+const emit = defineEmits<{ close: []; edit: [Memo]; status: [Memo, MemoStatus]; delete: [Memo]; retry: [Memo]; archive: [Memo, boolean] }>();
 
 const STATUSES: MemoStatus[] = ["todo", "doing", "done", "shelved"];
 const acts = computed(() => props.memo && memoActions(props.memo, { zentaoReady: zentao.ready, hasClaude: !!claude.status?.claude_path }));
@@ -104,13 +104,15 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
           </section>
 
           <p class="times">
-            创建 {{ t(memo.created_at) }}<template v-if="memo.updated_at !== memo.created_at"> · 更新 {{ t(memo.updated_at) }}</template><template v-if="memo.completed_at"> · 完成 {{ t(memo.completed_at) }}</template>
+            创建 {{ t(memo.created_at) }}<template v-if="memo.updated_at !== memo.created_at"> · 更新 {{ t(memo.updated_at) }}</template><template v-if="memo.completed_at"> · 完成 {{ t(memo.completed_at) }}</template><template v-if="memo.archived_at"> · 归档 {{ t(memo.archived_at) }}</template>
           </p>
         </div>
 
         <footer>
           <button class="btn danger" @click="emit('delete', memo)">删除</button>
           <span class="sp" />
+          <button v-if="memo.archived_at" class="btn ghost" @click="emit('archive', memo, false)">取消归档</button>
+          <button v-else-if="memo.status === 'done' || memo.status === 'shelved'" class="btn ghost" @click="emit('archive', memo, true)">归档</button>
           <button v-if="acts.folder" class="btn ghost" @click="openFolder(memo)">打开文件夹</button>
           <button v-if="acts.claude === 'open'" class="btn ghost" @click="openClaude(memo)">打开会话</button>
           <button v-else-if="acts.claude === 'new'" class="btn ghost" @click="askNewSession(memo)">新开会话</button>

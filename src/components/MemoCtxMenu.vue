@@ -9,7 +9,7 @@ import { askPush } from "../utils/pushState";
 
 // 行 / 卡片的右键菜单（也由 ⋯ 按钮、菜单键、Shift+F10 打开）；全局一个，由 MemoList 渲染
 const props = defineProps<{ memo: Memo | null; x: number; y: number }>();
-const emit = defineEmits<{ close: []; detail: [Memo]; edit: [Memo]; status: [Memo, MemoStatus]; delete: [Memo] }>();
+const emit = defineEmits<{ close: []; detail: [Memo]; edit: [Memo]; status: [Memo, MemoStatus]; delete: [Memo]; archive: [Memo, boolean] }>();
 
 const el = ref<HTMLElement>();
 const pos = reactive({ x: 0, y: 0 });
@@ -92,6 +92,8 @@ function onKey(e: KeyboardEvent) {
           {{ STATUS_LABEL[s] }}
         </button>
       </div>
+      <button v-if="memo.archived_at" type="button" role="menuitem" @click="run((m) => emit('archive', m, false))">取消归档</button>
+      <button v-else-if="memo.status === 'done' || memo.status === 'shelved'" type="button" role="menuitem" @click="run((m) => emit('archive', m, true))">归档</button>
       <hr />
       <button type="button" role="menuitem" @click="run(copyId)">复制 ID <code>{{ acts.copyId }}</code></button>
       <button v-if="acts.claude === 'open'" type="button" role="menuitem" @click="run(openClaude)">打开 Claude 会话</button>

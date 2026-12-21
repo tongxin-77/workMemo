@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import AiQuestions from "./AiQuestions.vue";
-import { ref } from "vue";
+import { computed, ref, watch } from "vue";
+import { VueDraggable, type SortableEvent } from "vue-draggable-plus";
 import { PRIORITY_LABEL, TYPE_LABEL, type Memo, type MemoStatus } from "../api";
-import { byDue, dueBadge, tagList, whoText } from "../utils/due";
+import { byDue, bySort, dropPlace, dueBadge, tagList, whoText } from "../utils/due";
 import { idChip, srcBadge } from "../utils/sync";
 import { openExternal } from "../utils/hours";
 import SyncWarn from "./SyncWarn.vue";
@@ -10,9 +11,17 @@ import ClaudeChip from "./ClaudeChip.vue";
 import MemoMenu from "./MemoMenu.vue";
 import IdChip from "./IdChip.vue";
 
-/** pending：AI 补全中的条目 id，显示为虚线卡片置于“待处理”列顶部 */
-const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[] }>();
-const emit = defineEmits<{ detail: [Memo]; menu: [Memo, number, number]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
+/** pending：AI 补全中的条目 id，显示为虚线卡片置于“待处理”列顶部；dragOff：不能拖动排序的原因（空 = 列内可排序；跨列改状态始终可用） */
+const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[]; dragOff?: string }>();
+const emit = defineEmits<{
+  detail: [Memo];
+  menu: [Memo, number, number];
+  answered: [Memo];
+  retry: [Memo];
+  reorder: [Memo, number | null, number | null, number[]];
+  /** 跨列：改状态，并放在落点（before / after / 该列新顺序；不能排序时只改状态） */
+  move: [Memo, MemoStatus, number | null, number | null, number[]];
+}>();
 
 const LANES: [MemoStatus, string, string][] = [
   ["todo", "待处理", "rgba(var(--c-ink), .3)"],
@@ -22,23 +31,28 @@ const LANES: [MemoStatus, string, string][] = [
 ];
 
 const isPending = (m: Memo) => props.pending.includes(m.id);
-const cards = (st: MemoStatus) =>
-  props.list.filter((m) => m.status === st).sort((a, b) => +isPending(b) - +isPending(a) || byDue(a, b));
+const lanesOf = () =>
+  Object.fromEntries(
+    LANES.map(([st]) => [st, props.list.filter((m) => m.status === st).sort((a, b) => +isPending(b) - +isPending(a) || bySort(byDue)(a, b))]),
+  ) as Record<MemoStatus, Memo[]>;
+// 拖动时由 VueDraggable 改写各列；列表刷新（含改状态被取消后的重新加载）后按新数据重建
+const source = computed(lanesOf);
+const lanes = ref(source.value);
+watch(source, (v) => (lanes.value = v));
 
-// HTML5 拖放：拖到另一列即改状态
-const dragging = ref<Memo | null>(null);
-const overLane = ref<MemoStatus | null>(null);
-
-function onDragStart(e: DragEvent, m: Memo) {
-  dragging.value = m;
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", String(m.id));
-  }
-}
-function onDragEnd() {
+// vue-draggable-plus：列内拖动 = 排序；拖到另一列 = 改状态并放在落点
+const dragging = ref<number | null>(null);
+function onEnd(e: SortableEvent) {
   dragging.value = null;
-  overLane.value = null;
+  const from = (e.from as HTMLElement).dataset.st as MemoStatus;
+  const to = (e.to as HTMLElement).dataset.st as MemoStatus;
+  const id = Number((e.item as HTMLElement).dataset.id);
+  if (from === to && e.oldIndex === e.newIndex) return;
+  const m = props.list.find((x) => x.id === id);
+  if (!m) return;
+  const p = dropPlace(lanes.value[to].filter((x) => !isPending(x)).map((x) => x.id), id);
+  if (from === to) emit("reorder", m, p.before, p.after, p.group);
+  else emit("move", m, to, p.before, p.after, p.group);
 }
 /** 右键菜单；菜单键 / Shift+F10 触发时没有鼠标坐标，菜单放在卡片左下 */
 function onMenu(e: MouseEvent, m: Memo) {
@@ -46,32 +60,30 @@ function onMenu(e: MouseEvent, m: Memo) {
   if (e.clientX || e.clientY) emit("menu", m, e.clientX, e.clientY);
   else emit("menu", m, r.left + 12, r.bottom - 4);
 }
-function onDrop(st: MemoStatus) {
-  const m = dragging.value;
-  onDragEnd();
-  if (m && m.status !== st) emit("status", m, st);
-}
 </script>
 
 <template>
   <div class="board">
-    <section
-      v-for="[st, name, color] in LANES"
-      :key="st"
-      class="lane"
-      :class="['l-' + st, { over: overLane === st }]"
-      @dragover.prevent="dragging && (overLane = st)"
-      @dragleave.self="overLane === st && (overLane = null)"
-      @drop.prevent="onDrop(st)"
-    >
+    <section v-for="[st, name, color] in LANES" :key="st" class="lane" :class="'l-' + st">
       <header>
         <i :style="{ background: color }" />
         <h2>{{ name }}</h2>
-        <span class="n">{{ cards(st).length }}</span>
+        <span class="n">{{ lanes[st].length }}</span>
       </header>
       <p v-if="st === 'done'" class="hint">拖到这里即完成</p>
-      <div class="cards">
-        <template v-for="m in cards(st)" :key="m.id">
+      <VueDraggable
+        v-model="lanes[st]"
+        class="cards"
+        :data-st="st"
+        group="board"
+        :sort="!dragOff"
+        :animation="150"
+        filter=".pending"
+        ghost-class="ghost"
+        @start="dragging = Number(($event.item as HTMLElement).dataset.id)"
+        @end="onEnd"
+      >
+        <template v-for="m in lanes[st]" :key="m.id">
         <article v-if="isPending(m)" class="card pending">
           <div class="t"><span>{{ m.title }}</span></div>
           <div class="meta"><span class="ai-pending">✨ AI 识别中…</span></div>
@@ -79,11 +91,9 @@ function onDrop(st: MemoStatus) {
         <article
           v-else
           class="card"
-          :class="{ dragging: dragging?.id === m.id, flash: flashId === m.id }"
-          draggable="true"
+          :class="{ dragging: dragging === m.id, flash: flashId === m.id }"
+          :data-id="m.id"
           tabindex="0"
-          @dragstart="onDragStart($event, m)"
-          @dragend="onDragEnd"
           @click="emit('detail', m)"
           @keydown.enter.self="emit('detail', m)"
           @contextmenu.prevent="onMenu($event, m)"
@@ -109,7 +119,7 @@ function onDrop(st: MemoStatus) {
           </div>
         </article>
         </template>
-      </div>
+      </VueDraggable>
     </section>
   </div>
 </template>
@@ -117,7 +127,7 @@ function onDrop(st: MemoStatus) {
 <style scoped>
 .board { position: absolute; inset: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 12px 0 16px; }
 .lane { display: flex; flex-direction: column; min-height: 0; border-radius: var(--r-lg); background: rgba(var(--c-hi), 0.38); border: 1px solid rgba(var(--c-edge), 0.6); transition: background 0.15s, box-shadow 0.15s; }
-.lane.over { background: rgba(var(--c-hi), 0.7); box-shadow: inset 0 0 0 2px rgba(var(--c-accent), 0.45); }
+.lane:has(.ghost) { background: rgba(var(--c-hi), 0.7); box-shadow: inset 0 0 0 2px rgba(var(--c-accent), 0.45); }
 .lane header { display: flex; align-items: center; gap: 8px; padding: 12px 14px 6px; }
 .lane header i { width: 8px; height: 8px; border-radius: 50%; }
 .lane h2 { font: 600 13.5px var(--font-d); }
@@ -127,7 +137,7 @@ function onDrop(st: MemoStatus) {
 .card { position: relative; background: rgba(var(--c-hi), 0.88); border-radius: var(--r-md); padding: 10px 12px 10px 16px; border: 1px solid transparent; cursor: grab;
   box-shadow: 0 1px 2px rgba(var(--c-shadow), 0.06); transition: border-color 0.15s, box-shadow 0.15s; }
 .card:hover { border-color: rgba(var(--c-accent), 0.25); box-shadow: 0 6px 18px -8px rgba(var(--c-shadow), 0.3); }
-.card.dragging { opacity: 0.45; }
+.card.dragging, .card.ghost { opacity: 0.45; }
 .card .pri { position: absolute; left: 6px; top: 12px; bottom: 12px; height: auto; width: 3px; }
 .card .t { display: flex; align-items: flex-start; gap: 6px; font-weight: 500; line-height: 1.45; }
 .card .t span { flex: 1; min-width: 0; overflow-wrap: anywhere; }

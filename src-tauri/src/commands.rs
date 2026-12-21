@@ -15,7 +15,10 @@ fn lock<'a>(db: &'a State<'_, Db>) -> Result<std::sync::MutexGuard<'a, Connectio
 
 #[tauri::command]
 pub fn list_memos(db: State<'_, Db>, query: ListQuery) -> Result<ListResult, String> {
-    db::list_memos(&*lock(&db)?, &query)
+    let conn = lock(&db)?;
+    // 自动归档在加载列表时执行（含启动时的首次加载），不另设定时器
+    db::auto_archive(&conn)?;
+    db::list_memos(&conn, &query)
 }
 
 #[tauri::command]
@@ -78,6 +81,23 @@ pub async fn set_memo_status(
 ) -> Result<Memo, String> {
     db::set_memo_status(&*lock(&db)?, id, &status)?;
     after_change(&db, id, consumed_hours, finish_comment).await
+}
+
+#[tauri::command]
+pub fn archive_memo(db: State<'_, Db>, id: i64, archived: bool) -> Result<Memo, String> {
+    db::archive_memo(&*lock(&db)?, id, archived)
+}
+
+/// 一键归档已完成、已搁置的条目，返回条数
+#[tauri::command]
+pub fn archive_finished(db: State<'_, Db>) -> Result<usize, String> {
+    db::archive_finished(&*lock(&db)?)
+}
+
+/// 拖动排序；group_ids 为拖动后该组的显示顺序（相邻条目无 sort_key 时据此初始化）
+#[tauri::command]
+pub fn reorder_memo(db: State<'_, Db>, id: i64, before_id: Option<i64>, after_id: Option<i64>, group_ids: Vec<i64>) -> Result<(), String> {
+    db::reorder_memo(&*lock(&db)?, id, before_id, after_id, &group_ids)
 }
 
 #[tauri::command]

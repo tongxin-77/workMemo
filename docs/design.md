@@ -82,6 +82,8 @@
 | 备注 | local_note | TEXT | 否 | 所有条目都有的备注，按 Markdown 展示；同步条目的备注只存本地，同步不覆盖 |
 | Claude 会话 | claude_session_id | TEXT | 否 | §15 新增：关联的 Claude Code 会话 id（一个任务一个，可换），空 = 未关联 |
 | 任务目录 | work_dir | TEXT | 否 | §15 新增：所关联会话的 cwd，或“新开会话”时所选目录；AI 预填工时据此跑 `git log` |
+| 归档时间 | archived_at | TEXT | 否 | §18 新增：非空 = 已归档（不是新状态）；只有 `done` / `shelved` 能归档，任何途径改回 `todo` / `doing` 时由 db 层清空 |
+| 手动顺序 | sort_key | REAL | 否 | §18 新增：组内拖动排序，升序、空值排后；新建（含同步新增）= 当前最小值 − 1 |
 
 project / person 表（3.5 新增）：
 
@@ -178,6 +180,13 @@ PRAGMA user_version = 2;
 ALTER TABLE memo ADD COLUMN claude_session_id TEXT;
 ALTER TABLE memo ADD COLUMN work_dir          TEXT;
 PRAGMA user_version = 3;
+
+-- §18 迁移：user_version 3 → 4（归档与拖动排序；两列均可空，旧数据不变）
+ALTER TABLE memo ADD COLUMN archived_at TEXT;
+ALTER TABLE memo ADD COLUMN sort_key    REAL;
+CREATE INDEX IF NOT EXISTS idx_memo_archived ON memo(archived_at);
+CREATE INDEX IF NOT EXISTS idx_memo_sort_key ON memo(sort_key);
+PRAGMA user_version = 4;
 ```
 
 ## 4. MVP 功能清单
@@ -375,7 +384,10 @@ workMemo/
 
 | Command | 参数 | 说明 |
 | --- | --- | --- |
-| `list_memos` | `query: { type?, status?: [], tag?, source?, project_id?, person_id?, has_questions?, due_from?, due_to?, created_from?, created_to?, completed_from?, completed_to?, keyword?, page = 1, page_size = 20 }`（§17 新增完成日期范围，按 `completed_at`） | 查询列表，返回 `{ list, total }`；`page_size = 0` 表示不分页、返回全部匹配条目（时间线/看板使用）；3.5 起每条带只读 `project_name`、`project_active`（停用项目小标变灰用）、`person_name`、`ai_questions`（无问题时为 `[]`），`source` 匹配渠道或提出人姓名，`project_id` / `person_id` 传 `0` 表示“无项目 / 无提出人”，`has_questions = true` 即“待确认” |
+| `list_memos` | `query: { type?, status?: [], tag?, source?, project_id?, person_id?, has_questions?, due_from?, due_to?, created_from?, created_to?, completed_from?, completed_to?, keyword?, page = 1, page_size = 20 }`（§17 新增完成日期范围，按 `completed_at`） | 查询列表，返回 `{ list, total }`；`page_size = 0` 表示不分页、返回全部匹配条目（时间线/看板使用）；3.5 起每条带只读 `project_name`、`project_active`（停用项目小标变灰用）、`person_name`、`ai_questions`（无问题时为 `[]`），`source` 匹配渠道或提出人姓名，`project_id` / `person_id` 传 `0` 表示“无项目 / 无提出人”，`has_questions = true` 即“待确认”；§18 `archived?: "exclude"（缺省）\| "only" \| "all"`，默认排除已归档；排序为 未完成在前 → `sort_key` 升序（空值排后）→ 截止日期…；每次调用先执行自动归档 |
+| `archive_memo` | `id, archived: bool` | §18，归档 / 取消归档（非 done / shelved 归档报错），不改 `updated_at`，返回更新后条目 |
+| `archive_finished` | 无 | §18，归档所有未归档的 done / shelved 条目，返回条数 |
+| `reorder_memo` | `id, before_id?, after_id?, group_ids: number[]` | §18，拖动排序，见 18.2；不改 `updated_at` |
 | `get_memo` | `id` | 查询单条 |
 | `create_memo` | `memo`（不含 id、时间字段；3.5 起 `source_person` 换成 `project_id?`、`person_id?`） | 新建，返回完整对象 |
 | `update_memo` | `id, memo, consumed_hours?, finish_comment?` | 整体更新，返回更新后对象；3.5 起顺带删除值已改变字段的 AI 问题；第 5 步起同步条目的远端字段保持原值，改为已完成时同样回写（禅道任务带工时） |
@@ -451,7 +463,7 @@ workMemo/
 - “+ 新建”弹窗保留，用于详细录入。
 - 状态筛选默认“全部”（可选未完成 / 待处理 / 进行中 / 已完成 / 已搁置）。
 - 时间线：按截止日期分组为 已逾期 / 今天 / 明天 / 本周 / 以后 / 无截止，另有“已完成”组（近 7 天完成的；状态筛选为“已完成”时显示全部）；分组头吸顶。行首圆形勾选框完成或重新打开（`set_memo_status`），点行打开详情抽屉（见 10.1b）。逾期截止日标红、明天到期标橙。右侧汇总栏显示今天的计数（已逾期 / 今天到期 / 进行中 / 今天已完成）及“生成总结”入口。
-- 看板：按状态分 4 列；拖动卡片到另一列即改状态（`set_memo_status`），点卡片打开详情抽屉（见 10.1b）。
+- 看板：按状态分 4 列；拖动卡片到另一列即改状态（`set_memo_status`），点卡片打开详情抽屉（见 10.1b）。§18 起列内拖动可排序，跨列改状态后放在落点；时间线可组内拖动排序（不能跨组）。
 - 右键菜单：时间线行、看板卡片右键（或聚焦后按菜单键 / Shift+F10，或点悬停出现的 [⋯]）在光标处弹出菜单：查看详情、编辑、改为（其余三个状态）、复制 ID、打开 / 新开 Claude 会话（装了 Claude 时）、打开文件夹（有工作目录时）、同步到禅道…（见 §16）、删除…（二次确认）。点外面、Esc、滚动、窗口缩放即关闭；只在行 / 卡片上屏蔽浏览器默认菜单，输入框照常可右键复制粘贴。
 - 删除在详情抽屉、右键菜单、编辑弹窗中提供，都需二次确认。
 - 第 5 步：顶栏 [⟳ 同步]（拉取中转圈、禁用）是唯一的同步入口（无启动/定时同步）。点击后 `sync_preview`：没有变化 → `ElMessage`“已是最新”，不弹窗；有变化 → 弹出**同步预览**（`SyncPreviewDialog.vue`），确认后提示新增/更新/完成/移除条数（有跳过时附“已跳过 N 条：本地已修改”），刷新列表，左侧导航底部更新“已同步 HH:mm”。待回写的重试在点击时自动进行、不需确认，结果附在提示中，⚠ 随列表刷新。同步条目标题前显示来源小标（飞书 / 禅道，禅道用青色以免与“完成”绿色混淆），点击打开 `external_url`；`sync_error` 非空时显示 ⚠，悬停看原因。
@@ -858,7 +870,7 @@ workMemo/
 
 | 工具 | 确认 | 说明 |
 | --- | --- | --- |
-| `memo_list` | | 第 9 节 `list_memos` 的全部条件（类型、状态、标签、来源、项目/提出人名称或 id、待确认、关键字、截止/创建/完成日期范围）+ 分页（默认 50，≤ 200），返回精简行 |
+| `memo_list` | | 第 9 节 `list_memos` 的全部条件（类型、状态、标签、来源、项目/提出人名称或 id、待确认、关键字、截止/创建/完成日期范围）+ 分页（默认 50，≤ 200），返回精简行；§18 默认不返回已归档的，`include_archived = true` 时包含 |
 | `memo_get` | | 全部字段 + `read_only_fields`（同步条目的标题/内容/截止，项目取自远端时含项目）+ `attachments`（备注引用的图片的本机绝对路径，备注原文中的 `att:` 引用不变；不支持经 MCP 上传图片） |
 | `memo_create` | | 新建本地条目（只有 title 必填；新项目/人员名称加入清单） |
 | `memo_update` | 条件 | 部分更新（含备注）；同步条目远端字段拒绝修改；同步条目改为已完成 → 确认后回写，禅道任务须带 `consumed_hours`，可带 `finish_comment` |
@@ -899,3 +911,21 @@ workMemo/
 - 设置 → MCP（10.4）：`mcp_status` 调 `claude mcp get workmemo`（会顺带做健康检查，即启动一次 `--mcp`），`mcp_register` 调 `claude mcp add --scope user workmemo -- <当前程序> --mcp`（参数已对照本机 `claude mcp add --help` 核实；已注册则先 `claude mcp remove workmemo`），`mcp_unregister` 调 `claude mcp remove workmemo`。claude.exe 按 15.2 的检测方式查找；`std::process::Command` 逐个参数、无窗口。开发版注册的是 `target\debug\workmemo.exe`，界面提示改用正式版重新注册。
 - 安全：任何工具都不返回密钥（`settings_get` 只给既有掩码，单测扫描全部工具输出确认没有 API Key / App Secret / 禅道密码）；AI 不接触 SQL，参数一律按 schema 校验后走现有函数的参数化查询；远端写入只发生在两步确认之后；不启动终端、不打开资源管理器。
 - 未核实 / 风险：Claude Code 尚未实际验证 2026-07-28 新版协议路径（当前客户端走 initialize）；`claude mcp get` 的输出格式（`Command:` / `Args:` 行）按本机 2.1.351 的输出解析，日后版本变化时状态可能显示不全（注册本身不受影响）；同一时刻 GUI 与 MCP 各自的“同一时刻只跑一个同步”锁互不知晓，同时同步时靠指纹跳过保证不写错。
+
+## 18. 已完成归档与拖动排序
+
+> 2026-12-21。代码：`db.rs`（迁移 3 → 4、`archive_memo` / `archive_finished` / `auto_archive` / `reorder_memo`、`list_memos` 的 `archived` 与 ORDER BY）、`commands.rs`、`mcp.rs`（`memo_list.include_archived`）、`sync.rs`（新增条目的 `sort_key`）；前端 `TimelineView.vue` / `BoardView.vue`（`vue-draggable-plus`）、`MemoList.vue`、`MemoCtxMenu.vue`、`MemoDetail.vue`、`Settings.vue`、`utils/due.ts`、`utils/scope.ts`。
+
+### 18.1 归档
+
+- `archived_at` 非空即已归档，不新增状态。done / shelved 可归档、可取消归档；改回 todo / doing（GUI、助手、MCP 都走 `set_memo_status` / `update_memo`）时同一条 UPDATE 清空 `archived_at`。同步只会把条目置为 done，不碰 `archived_at`，不会重新激活。
+- 入口：右键菜单、详情抽屉的 [归档] / [取消归档]；底栏 [归档已完成（N）]（N = 未归档的 done + shelved，二次确认后批量归档）。
+- 自动归档：设置“完成 N 天后自动归档”（setting `auto_archive_days`，0 = 关闭，默认关闭），完成日期 ≤ 今天 − N 天的 done 条目归档（已搁置的不自动归档）；在每次 `list_memos` 时执行（含启动后的首次加载），不设定时器。
+- 可见性：全部 / 今日到期 / 待确认、筛选、看板、时间线、MCP `memo_list`（`include_archived = true` 时包含）默认排除已归档；左侧导航「归档」只列已归档的，可搜索、可与筛选行组合，按归档月份分组（看板视图下也显示该列表），不能拖动排序。日报 / 周报与 `summary_data` 照常统计已归档的。
+
+### 18.2 拖动排序
+
+- 排序：组内先按 `sort_key` 升序（空值排后），都为空的按原规则（时间线：截止日期、优先级；已完成组：完成时间倒序）。分组逻辑不变。
+- `reorder_memo(id, before_id?, after_id?, group_ids)`：before / after 为落点上下相邻条目。两者都有 `sort_key` → 取中间值；只有一侧（组首 / 组尾）→ 相邻值 ∓ 1；相邻条目没有 `sort_key`，或间隔 < 1e-6 → 按 `group_ids`（拖动后该组的显示顺序）依次编号 1..n。只写涉及的行，不改 `updated_at`（不影响同步的改动检测）。
+- 有关键字搜索或 AI 查询条件、或在「归档」视图时不能排序，底栏显示原因；看板此时仍可拖到另一列改状态（不写落点）。看板跨列：先走原改状态流程（禅道工时、回写确认），成功后再写落点；取消则卡片回到原列。
+

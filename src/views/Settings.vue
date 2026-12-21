@@ -65,6 +65,8 @@ const blank = () => ({
   zt_account: "",
   ztPwd: "",
   zt_projects: [] as ZentaoProject[],
+  /** 完成 N 天后自动归档，0 = 关闭 */
+  archive_days: 0,
 });
 const form = reactive(blank());
 /** 已保存密钥的掩码，空 = 未保存过 */
@@ -230,6 +232,7 @@ function fill(s: Settings) {
     zt_account: s.zentao_account,
     ztPwd: "",
     zt_projects: s.zentao_projects.map((p) => ({ ...p })),
+    archive_days: s.auto_archive_days,
   });
   Object.assign(masked, { key: s.ai_api_key, fs: s.feishu_app_secret, zt: s.zentao_password });
   Object.assign(clear, { key: false, fs: false, zt: false });
@@ -285,6 +288,7 @@ async function persist() {
     zentao_password: form.ztPwd,
     zentao_password_clear: clear.zt,
     zentao_projects: form.zt_projects,
+    auto_archive_days: Math.max(0, Math.floor(Number(form.archive_days) || 0)),
   });
   const vendor = form.vendor;
   fill(s);
@@ -404,6 +408,17 @@ const MAP: [keyof FeishuTable, string, string][] = [
             <div class="test">
               <span :class="tests.ai.cls">{{ tests.ai.text }}</span>
               <button class="btn sm" :disabled="tests.ai.busy" @click="runTest('ai')">测试连接</button>
+            </div>
+          </section>
+          <section class="sec">
+            <div class="sec-h"><h3>归档</h3><span class="help">已归档的条目在左侧「归档」中查看</span></div>
+            <div class="kv">
+              <label class="lbl" for="archiveDays">自动归档</label>
+              <div class="key">
+                <span>完成</span>
+                <input id="archiveDays" v-model.number="form.archive_days" class="field days" type="number" min="0" max="3650" step="1" />
+                <span>天后自动归档（0 = 关闭）</span>
+              </div>
             </div>
           </section>
           <!-- 3.5 清单：即时生效，不经过“保存” -->
@@ -651,6 +666,7 @@ footer .left { margin-right: auto; }
 .lbl { font-size: 13px; color: var(--ink-2); }
 .lbl.top { align-self: start; padding-top: 8px; }
 .key { display: flex; align-items: center; gap: 10px; }
+.key .days { width: 80px; flex: none; }
 .field:disabled { background: rgba(var(--c-ink), 0.035); }
 .link { font-size: 12.5px; color: var(--accent); white-space: nowrap; }
 .link:hover { text-decoration: underline; }

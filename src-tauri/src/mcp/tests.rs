@@ -767,3 +767,22 @@ fn memo_get_lists_attachment_paths_and_delete_removes_folder() {
     assert!(!att.exists(), "删除条目连同附件目录");
     assert!(dir.join("workmemo.db").exists());
 }
+
+#[test]
+fn memo_list_include_archived() {
+    let s = srv();
+    let a = new_id(&ok(&s, "memo_create", json!({"title": "已完成并归档", "status": "done"})));
+    ok(&s, "memo_create", json!({"title": "进行中", "status": "doing"}));
+    db::archive_memo(&s.conn().unwrap(), a, true).unwrap();
+    let titles = |v: Value| v["items"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(titles(ok(&s, "memo_list", json!({}))), ["进行中"], "默认不返回已归档的");
+    assert_eq!(titles(ok(&s, "memo_list", json!({"include_archived": false}))), ["进行中"]);
+    let all = ok(&s, "memo_list", json!({"include_archived": true}));
+    assert_eq!(titles(all.clone()), ["进行中", "已完成并归档"]);
+    assert!(all["items"][1]["archived_at"].is_string());
+    // MCP 改回未完成：同时取消归档
+    let r = ok(&s, "memo_set_status", json!({"id": a, "status": "todo"}));
+    assert_eq!(r["memo"]["status"], "todo");
+    assert!(db::get_memo(&s.conn().unwrap(), a).unwrap().archived_at.is_none());
+    assert_eq!(titles(ok(&s, "memo_list", json!({}))).len(), 2);
+}

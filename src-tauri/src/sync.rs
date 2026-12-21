@@ -465,8 +465,9 @@ fn apply_item(conn: &Connection, p: &Planned, r: &mut SyncResult) -> Result<bool
         conn.execute(
             &format!(
                 "INSERT INTO memo (title, content, type, status, priority, project_id, source_channel, due_date, tags,
-                                   source, external_type, external_id, external_url, synced_at, project_remote)
-                 VALUES (?1, ?2, ?3, 'todo', 'medium', ?4, ?5, ?6, '', ?7, ?8, ?9, ?10, {NOW}, ?11)"
+                                   source, external_type, external_id, external_url, synced_at, project_remote, sort_key)
+                 VALUES (?1, ?2, ?3, 'todo', 'medium', ?4, ?5, ?6, '', ?7, ?8, ?9, ?10, {NOW}, ?11, {})",
+                db::TOP_SORT_KEY
             ),
             params![
                 clean_title(&it.title),
@@ -1102,6 +1103,45 @@ mod tests {
         assert!(r.errors[0].starts_with("禅道：") && r.errors[0].contains("无法连接"), "{:?}", r.errors);
         assert_eq!(r.removed, 0);
         assert_eq!(by_ext(&db, "task", "101").sync_error, "");
+    }
+
+    #[test]
+    fn sync_keeps_sort_key_and_archived_at() {
+        let _s = serial();
+        let state = Arc::new(StdMutex::new(zentao_data()));
+        let srv = zentao_server(state.clone());
+        let db = new_db();
+        let remotes = zt_remotes(&srv.base);
+        let local = db::create_memo(&db.lock().unwrap(), &serde_json::from_str(r#"{"title":"本地"}"#).unwrap()).unwrap();
+        run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        // 新进来的远端条目排在顶部（比已有最小值更小）
+        let a = by_ext(&db, "task", "101");
+        assert!(a.sort_key.unwrap() < local.sort_key.unwrap(), "{:?} {:?}", a.sort_key, local.sort_key);
+        // 104 已完成并归档、101 手动排过序；远端改名 / 关闭后再同步，sort_key 与 archived_at 都不变，状态不被重新激活
+        let d = by_ext(&db, "task", "104");
+        {
+            let c = db.lock().unwrap();
+            db::set_memo_status(&c, d.id, "done").unwrap();
+            c.execute("UPDATE memo SET pending_writeback = NULL WHERE id = ?1", [d.id]).unwrap();
+            db::archive_memo(&c, d.id, true).unwrap();
+            c.execute("UPDATE memo SET sort_key = 42.5 WHERE id = ?1", [a.id]).unwrap();
+        }
+        let archived = db::get_memo(&db.lock().unwrap(), d.id).unwrap().archived_at;
+        {
+            let mut s = state.lock().unwrap();
+            s["tasks"]["11"][0]["name"] = json!("任务A（改名）");
+            s["tasks"]["11"][3]["name"] = json!("任务D（改名）");
+            s["tasks"]["11"][3]["status"] = json!("closed");
+        }
+        let r = run(run_sync(&db, &remotes, vec![], None)).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let c = db.lock().unwrap();
+        let a2 = db::get_memo(&c, a.id).unwrap();
+        assert_eq!((a2.title.as_str(), a2.sort_key), ("任务A（改名）", Some(42.5)));
+        let d2 = db::get_memo(&c, d.id).unwrap();
+        assert_eq!((d2.title.as_str(), d2.status.as_str()), ("任务D（改名）", "done"));
+        assert!(d2.archived_at.is_some() && d2.archived_at == archived, "归档时间不变");
+        assert_eq!(d2.sort_key, d.sort_key);
     }
 
     #[test]

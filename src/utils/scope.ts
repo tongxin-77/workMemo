@@ -1,7 +1,7 @@
 import type { ListQuery, MemoStatus, MemoType, QueryFilter } from "../api";
 
 /** 左侧导航（预设范围） */
-export type Scope = "all" | "today" | "questions";
+export type Scope = "all" | "today" | "questions" | "archive";
 
 const OPEN: MemoStatus[] = ["todo", "doing"];
 
@@ -42,6 +42,7 @@ export function buildQuery(scope: Scope, f: QueryFilter, today: string): ListQue
     due_from: dueFrom,
     due_to: dueTo,
     has_questions: scope === "questions" ? true : null, // 待确认 = 有 AI 追问的条目
+    archived: scope === "archive" ? "only" : null, // 其他范围默认排除已归档的
     page_size: 0, // 时间线/看板需要全部匹配条目，数据量小（万条以内）不分页
   };
 }

@@ -66,3 +66,33 @@ export const whoText = (m: Memo) =>
 export const byDue = (a: Memo, b: Memo) =>
   (a.due_date || "9999").localeCompare(b.due_date || "9999") ||
   ["high", "medium", "low"].indexOf(a.priority) - ["high", "medium", "low"].indexOf(b.priority);
+
+/** 组内排序：有 sort_key 的按升序排在前面，都没有的再按原规则 fallback */
+export const bySort =
+  (fallback: (a: Memo, b: Memo) => number) =>
+  (a: Memo, b: Memo): number =>
+    a.sort_key != null && b.sort_key != null
+      ? a.sort_key - b.sort_key
+      : a.sort_key != null
+        ? -1
+        : b.sort_key != null
+          ? 1
+          : fallback(a, b);
+
+/** 归档视图：按归档月份分组（新的在前），组内按归档时间倒序 */
+export function archiveGroups(list: Memo[]): { key: string; name: string; rows: Memo[] }[] {
+  const rows = [...list].sort((a, b) => (b.archived_at ?? "").localeCompare(a.archived_at ?? ""));
+  const out: { key: string; name: string; rows: Memo[] }[] = [];
+  for (const m of rows) {
+    const key = (m.archived_at ?? "").slice(0, 7);
+    if (out[out.length - 1]?.key !== key) out.push({ key, name: key ? `${key.slice(0, 4)}年${Number(key.slice(5, 7))}月` : "未知", rows: [] });
+    out[out.length - 1].rows.push(m);
+  }
+  return out;
+}
+
+/** 拖动后的落点：上下相邻条目与该组的新顺序（ids 为拖动后的显示顺序） */
+export function dropPlace(ids: number[], id: number): { before: number | null; after: number | null; group: number[] } {
+  const i = ids.indexOf(id);
+  return { before: i > 0 ? ids[i - 1] : null, after: i >= 0 && i < ids.length - 1 ? ids[i + 1] : null, group: ids };
+}

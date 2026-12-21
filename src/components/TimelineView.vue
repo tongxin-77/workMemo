@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import AiQuestions from "./AiQuestions.vue";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
+import { VueDraggable, type SortableEvent } from "vue-draggable-plus";
 import { STATUS_LABEL, TYPE_LABEL, PRIORITY_LABEL, type Memo, type MemoStatus } from "../api";
-import { addDays, byDue, dueBadge, groupOf, md, tagList, weekday, weekEnd, whoText, type GroupKey } from "../utils/due";
+import { addDays, archiveGroups, byDue, bySort, dropPlace, dueBadge, groupOf, md, tagList, weekday, weekEnd, whoText, type GroupKey } from "../utils/due";
 import { idChip, srcBadge } from "../utils/sync";
 import { openExternal } from "../utils/hours";
 import SyncWarn from "./SyncWarn.vue";
@@ -10,9 +11,17 @@ import ClaudeChip from "./ClaudeChip.vue";
 import MemoMenu from "./MemoMenu.vue";
 import IdChip from "./IdChip.vue";
 
-/** pending：AI 补全中的条目 id，暂列于顶部“刚刚添加”分组；allDone：已完成组不限近 7 天（状态筛选为“已完成”） */
-const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[]; allDone?: boolean }>();
-const emit = defineEmits<{ detail: [Memo]; menu: [Memo, number, number]; status: [Memo, MemoStatus]; answered: [Memo]; retry: [Memo] }>();
+/** pending：AI 补全中的条目 id，暂列于顶部“刚刚添加”分组；allDone：已完成组不限近 7 天（状态筛选为“已完成”）；
+ * archive：归档视图，按归档月份分组；dragOff：不能拖动排序的原因（空 = 可以组内拖动） */
+const props = defineProps<{ list: Memo[]; flashId: number | null; pending: number[]; allDone?: boolean; archive?: boolean; dragOff?: string }>();
+const emit = defineEmits<{
+  detail: [Memo];
+  menu: [Memo, number, number];
+  status: [Memo, MemoStatus];
+  answered: [Memo];
+  retry: [Memo];
+  reorder: [Memo, number | null, number | null, number[]];
+}>();
 
 const GROUPS: [GroupKey | "new", string][] = [
   ["new", "刚刚添加"],
@@ -33,13 +42,30 @@ function sub(k: GroupKey | "new") {
   return "";
 }
 
-const groups = computed(() =>
-  GROUPS.map(([key, name]) => {
-    const rows = props.list.filter((m) => (props.pending.includes(m.id) ? "new" : groupOf(m, props.allDone)) === key);
-    rows.sort(key === "done" ? (a, b) => (b.completed_at ?? "").localeCompare(a.completed_at ?? "") : byDue);
-    return { key, name, sub: sub(key), rows };
-  }).filter((g) => g.rows.length),
+const byDone = (a: Memo, b: Memo) => (b.completed_at ?? "").localeCompare(a.completed_at ?? "");
+const computedGroups = computed(() =>
+  props.archive
+    ? archiveGroups(props.list).map((g) => ({ ...g, sub: "" }))
+    : GROUPS.map(([key, name]) => {
+        const rows = props.list.filter((m) => (props.pending.includes(m.id) ? "new" : groupOf(m, props.allDone)) === key);
+        rows.sort(bySort(key === "done" ? byDone : byDue));
+        return { key: key as string, name, sub: sub(key), rows };
+      }).filter((g) => g.rows.length),
 );
+// 拖动时由 VueDraggable 改写各组的 rows；列表刷新后按新数据重建
+const groups = ref(computedGroups.value);
+watch(computedGroups, (v) => (groups.value = v));
+
+/** 组内拖动结束：取拖动后的顺序，交给上层写入 sort_key（只能组内拖动，不能跨组） */
+function onEnd(e: SortableEvent, key: string) {
+  if (e.oldIndex === e.newIndex) return;
+  const rows = groups.value.find((g) => g.key === key)?.rows ?? [];
+  const id = Number((e.item as HTMLElement).dataset.id);
+  const m = rows.find((r) => r.id === id);
+  if (!m) return;
+  const p = dropPlace(rows.map((r) => r.id), id);
+  emit("reorder", m, p.before, p.after, p.group);
+}
 
 /** 右键菜单；菜单键 / Shift+F10 触发时没有鼠标坐标，菜单放在行标题下方 */
 function onMenu(e: MouseEvent, m: Memo) {
@@ -61,13 +87,21 @@ function toggle(m: Memo) {
 </script>
 
 <template>
-  <main class="list" aria-label="按截止时间分组">
+  <main class="list" :class="{ nodrag: dragOff || archive }" :aria-label="archive ? '按归档月份分组' : '按截止时间分组'">
     <section v-for="g in groups" :key="g.key" class="group" :class="'g-' + g.key">
       <div class="ghead">
         <h2>{{ g.name }}</h2>
         <span v-if="g.sub" class="d">{{ g.sub }}</span>
         <span class="n">{{ g.rows.length }}</span>
       </div>
+      <VueDraggable
+        v-model="g.rows"
+        :disabled="!!dragOff || archive || g.key === 'new'"
+        :group="'tl-' + g.key"
+        :animation="150"
+        ghost-class="ghost"
+        @end="onEnd($event, g.key)"
+      >
       <template v-for="m in g.rows" :key="m.id">
       <div v-if="g.key === 'new'" class="row pending">
         <button class="chk" disabled aria-label="AI 识别中" />
@@ -82,6 +116,7 @@ function toggle(m: Memo) {
         v-else
         class="row"
         :class="[m.status, { flash: flashId === m.id, checking: checking === m.id }]"
+        :data-id="m.id"
         tabindex="0"
         @click="emit('detail', m)"
         @keydown.enter.self="emit('detail', m)"
@@ -116,6 +151,7 @@ function toggle(m: Memo) {
         <span class="acts">详情</span>
       </div>
       </template>
+      </VueDraggable>
     </section>
     <p v-if="!groups.length" class="empty">没有符合条件的条目。换个筛选条件，或在上方一句话新建。</p>
   </main>
@@ -161,5 +197,7 @@ function toggle(m: Memo) {
 .chips { display: flex; gap: 4px; flex: none; align-items: center; }
 .acts { opacity: 0; transition: opacity 0.15s; font-size: 12px; color: var(--accent); text-align: right; }
 .row:hover .acts, .row:focus-within .acts { opacity: 1; }
+.list:not(.nodrag) .row:not(.pending) { cursor: grab; }
+.row.ghost { opacity: 0.4; background: var(--accent-soft); }
 .empty { padding: 48px 0; text-align: center; color: var(--ink-3); font-size: 13px; }
 </style>

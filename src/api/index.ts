@@ -58,6 +58,10 @@ export interface Memo extends MemoInput {
   /** §15：关联的 Claude Code 会话 id 与任务目录 */
   claude_session_id: string | null;
   work_dir: string | null;
+  /** 归档时间；非空 = 已归档 */
+  archived_at: string | null;
+  /** 组内手动顺序（升序，空值排后） */
+  sort_key: number | null;
 }
 
 export type MemoSource = "local" | "feishu" | "zentao";
@@ -82,6 +86,8 @@ export interface ListQuery {
   keyword?: string | null;
   created_from?: string | null;
   created_to?: string | null;
+  /** 归档：缺省 = 排除已归档，"only" = 只看已归档，"all" = 不限 */
+  archived?: "exclude" | "only" | "all" | null;
   page?: number;
   page_size?: number;
 }
@@ -96,6 +102,13 @@ export const updateMemo = (id: number, memo: MemoInput, consumedHours?: number, 
 export const setMemoStatus = (id: number, status: MemoStatus, consumedHours?: number, finishComment?: string) =>
   invoke<Memo>("set_memo_status", { id, status, consumedHours, finishComment });
 export const deleteMemo = (id: number) => invoke<void>("delete_memo", { id });
+/** 归档 / 取消归档（只有已完成、已搁置的能归档） */
+export const archiveMemo = (id: number, archived: boolean) => invoke<Memo>("archive_memo", { id, archived });
+/** 一键归档所有已完成、已搁置的条目，返回条数 */
+export const archiveFinished = () => invoke<number>("archive_finished");
+/** 拖动排序：beforeId / afterId 为落点上下相邻的条目；groupIds 为拖动后该组的显示顺序 */
+export const reorderMemo = (id: number, beforeId: number | null, afterId: number | null, groupIds: number[]) =>
+  invoke<void>("reorder_memo", { id, beforeId, afterId, groupIds });
 export const listTags = () => invoke<string[]>("list_tags");
 
 // ---- 项目 / 人员清单与 AI 追问（3.5） ----
@@ -156,6 +169,8 @@ export interface Settings {
   zentao_password: string;
   /** 要同步的禅道项目；为空时同步不拉取禅道 */
   zentao_projects: ZentaoProject[];
+  /** 完成 N 天后自动归档，0 = 关闭 */
+  auto_archive_days: number;
 }
 /** 选中的禅道项目（name 为禅道上的项目名，保存时加入项目清单） */
 export interface ZentaoProject {
@@ -199,6 +214,7 @@ export interface SettingsInput {
   zentao_password?: string;
   zentao_password_clear?: boolean;
   zentao_projects?: ZentaoProject[];
+  auto_archive_days?: number;
 }
 /** A4 校验后的筛选条件，字段与 ListQuery 一致 */
 export type QueryFilter = Pick<

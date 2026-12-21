@@ -292,6 +292,7 @@ impl Server {
             person_id: a.get("person_id").and_then(Value::as_i64),
             page: a.get("page").and_then(Value::as_i64).unwrap_or(1).max(1),
             page_size: a.get("page_size").and_then(Value::as_i64).unwrap_or(50).clamp(1, 200),
+            archived: flag(a, "include_archived").then(|| "all".to_string()),
             ..Default::default()
         };
         for (k, slot) in [
@@ -796,6 +797,7 @@ pub fn tools() -> Vec<Value> {
                 "person": s("提出人姓名或别名"),
                 "person_id": int("提出人 id；0 = 无提出人"),
                 "has_questions": {"type": "boolean", "description": "true = 只看有 AI 待确认问题的"},
+                "include_archived": {"type": "boolean", "description": "true = 包含已归档的条目（默认不返回已归档的）"},
                 "tag": s("标签（整词匹配）"),
                 "source": s("渠道或提出人姓名（模糊匹配）"),
                 "keyword": s("标题、内容、提出人（含别名）关键字"),
@@ -1138,7 +1140,7 @@ fn row(m: &Memo) -> Value {
         "source": m.source, "external_type": m.external_type, "external_id": m.external_id, "sync_error": m.sync_error,
         "pending_writeback": m.pending_writeback.is_some(), "questions": m.ai_questions.len(),
         "work_dir": m.work_dir, "claude_session_id": m.claude_session_id,
-        "created_at": m.created_at, "updated_at": m.updated_at, "completed_at": m.completed_at,
+        "created_at": m.created_at, "updated_at": m.updated_at, "completed_at": m.completed_at, "archived_at": m.archived_at,
     })
 }
 
