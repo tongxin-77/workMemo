@@ -56,6 +56,7 @@ function onEnd(e: SortableEvent) {
 }
 /** 右键菜单；菜单键 / Shift+F10 触发时没有鼠标坐标，菜单放在卡片左下 */
 function onMenu(e: MouseEvent, m: Memo) {
+  e.preventDefault();
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
   if (e.clientX || e.clientY) emit("menu", m, e.clientX, e.clientY);
   else emit("menu", m, r.left + 12, r.bottom - 4);
@@ -83,21 +84,24 @@ function onMenu(e: MouseEvent, m: Memo) {
         @start="dragging = Number(($event.item as HTMLElement).dataset.id)"
         @end="onEnd"
       >
-        <template v-for="m in lanes[st]" :key="m.id">
-        <article v-if="isPending(m)" class="card pending">
-          <div class="t"><span>{{ m.title }}</span></div>
-          <div class="meta"><span class="ai-pending">✨ AI 识别中…</span></div>
-        </article>
+        <!-- 卡片必须是 v-for 的直接元素：包一层 <template v-for> + v-if 会让每张卡片成为带首尾锚点的 Fragment，
+             跨列时 SortableJS 把卡片节点搬回原列后它已不在锚点之间，Vue 移除 Fragment 时漏删它，原列留下半透明残影 -->
         <article
-          v-else
+          v-for="m in lanes[st]"
+          :key="m.id"
           class="card"
-          :class="{ dragging: dragging === m.id, flash: flashId === m.id }"
-          :data-id="m.id"
-          tabindex="0"
-          @click="emit('detail', m)"
-          @keydown.enter.self="emit('detail', m)"
-          @contextmenu.prevent="onMenu($event, m)"
+          :class="isPending(m) ? 'pending' : { dragging: dragging === m.id, flash: flashId === m.id }"
+          :data-id="isPending(m) ? undefined : m.id"
+          :tabindex="isPending(m) ? undefined : 0"
+          @click="isPending(m) || emit('detail', m)"
+          @keydown.enter.self="isPending(m) || emit('detail', m)"
+          @contextmenu="isPending(m) || onMenu($event, m)"
         >
+          <template v-if="isPending(m)">
+            <div class="t"><span>{{ m.title }}</span></div>
+            <div class="meta"><span class="ai-pending">✨ AI 识别中…</span></div>
+          </template>
+          <template v-else>
           <span class="pri" :class="m.priority" :title="'优先级 ' + PRIORITY_LABEL[m.priority]" />
           <div class="t">
             <button v-if="srcBadge(m)" class="src" :class="srcBadge(m)!.cls" :title="srcBadge(m)!.tip" @click.stop="openExternal(m.external_url)">{{ srcBadge(m)!.text }}</button>
@@ -117,8 +121,8 @@ function onMenu(e: MouseEvent, m: Memo) {
           <div v-if="tagList(m).length" class="tags">
             <span v-for="t in tagList(m)" :key="t">#{{ t }}</span>
           </div>
+          </template>
         </article>
-        </template>
       </VueDraggable>
     </section>
   </div>

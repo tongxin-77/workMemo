@@ -102,8 +102,9 @@ function toggle(m: Memo) {
         ghost-class="ghost"
         @end="onEnd($event, g.key)"
       >
-      <template v-for="m in g.rows" :key="m.id">
-      <div v-if="g.key === 'new'" class="row pending">
+      <!-- 行必须是 v-for 的直接元素（不能用 <template v-for> 包 v-if，否则每行成为 Fragment，拖动后 Vue 删行会漏删节点，见 BoardView） -->
+      <template v-if="g.key === 'new'">
+      <div v-for="m in g.rows" :key="m.id" class="row pending">
         <button class="chk" disabled aria-label="AI 识别中" />
         <div class="rmain">
           <span class="pri" style="opacity: 0.1" />
@@ -112,8 +113,11 @@ function toggle(m: Memo) {
         </div>
         <span /><span />
       </div>
+      </template>
+      <template v-else>
       <div
-        v-else
+        v-for="m in g.rows"
+        :key="m.id"
         class="row"
         :class="[m.status, { flash: flashId === m.id, checking: checking === m.id }]"
         :data-id="m.id"
