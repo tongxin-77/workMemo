@@ -5706,7 +5706,7 @@ dependencies = [
 
 [[package]]
 name = "workmemo"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bzip2 0.6.1",
  "cpal",

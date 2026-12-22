@@ -4,6 +4,22 @@
 
 ## [未发布]
 
+## [0.1.5] - 2026-12-22
+
+### 新增
+
+- 会议记录：左侧导航新增「会议」，本机实时语音转写并区分说话人，音频只在本机处理、不上传
+- 首次使用需下载转写模型（约 200MB，解压后约 280MB），可在会议页或设置里下载；下载不了时可手动导入模型目录
+- 录音中实时显示字幕，不同说话人不同颜色；切换到其他页面录音不中断
+- 会议结束后自动整场重新区分说话人，校正实时标签；可填参会人数提高准确度，也可手动重新校正
+- 会议详情：点一句从该处播放录音；说话人可改名、关联人员，改一次整场生效
+- AI 生成会议纪要（议题、结论、分歧与待定）和待办；待办可编辑后一键转为任务，自动带负责人、项目和截止日期，重新生成不会重复创建
+- 麦克风被 Windows 隐私设置禁止、中途断开或写盘失败时给出提示，已录内容会保留
+
+### 修复
+
+- 看板跨列拖动后，原列残留一张半透明卡片
+
 ## [0.1.4] - 2026-12-21
 
 ### 新增
@@ -71,7 +87,8 @@
 - 检查更新
 - 浅色 / 深色主题
 
-[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.4...HEAD
+[未发布]: https://github.com/tongxin-77/workMemo/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.5
 [0.1.4]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.4
 [0.1.3]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.3
 [0.1.2]: https://github.com/tongxin-77/workMemo/releases/tag/v0.1.2
